@@ -1,6 +1,6 @@
-# 医疗智能问答系统（Medical RAG）
+# 医疗智能问答系统（Medical）
 
-基于 **LangGraph + FastAPI + Milvus + 硅基流动 LLM** 的多轮医疗问答系统。
+基于 **LangGraph + FastAPI + Milvus + LLM** 的多轮医疗问答系统。
 知识库来自开源中文医疗问答数据集（清洗后约 60.5 万条）。
 
 不只做「检索 → 生成」那条直线：多轮对话里真正难的是**这句话该不该检索、用哪句去检索、
