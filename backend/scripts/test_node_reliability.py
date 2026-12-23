@@ -18,6 +18,7 @@
 """
 import sys
 import asyncio
+import json
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -639,6 +640,8 @@ async def t_tool_and_memory_in_graph():
     ⑧ 的 `TimeoutPolicy` 当初就是这样栽的（每个节点单看都对，一 compile 就抛）。
     """
     print("== ⑤⑦ 图级联调（两个开关都打开，走完整图）==")
+    # ⚠️ 下面两个 lambda 的**第一个位置参数是 user_id**（T57 起记忆按用户分桶）。
+    # 反斜杠续行的 with 里不能插注释（注释会截断逻辑行），所以说明放这里。
     with patch_graph(), \
          patch("app.rag_chain.get_generation_chain", chain_ok), \
          patch("app.rag_chain.get_insufficient_chain", chain_ok), \
@@ -648,17 +651,19 @@ async def t_tool_and_memory_in_graph():
                           "summary": "BMI ≈ 22.9，按中国成人标准属于「正常」。",
                           "data": {"bmi": 22.9, "category": "正常"}}), \
          patch("app.long_term_memory.recall",
-               lambda: ([{"kind": "allergy", "text": "对青霉素过敏"}],
-                        "【用户长期病史（跨会话记忆）】\n- 过敏史：对青霉素过敏")), \
+               lambda _uid: ([{"kind": "allergy", "text": "对青霉素过敏"}],
+                             "【用户长期病史（跨会话记忆）】\n- 过敏史：对青霉素过敏")), \
          patch("app.long_term_memory.learn_from_turn",
-               lambda q, a: [{"kind": "history", "text": "高血压 10 年"}]), \
+               lambda _uid, q, a: [{"kind": "history", "text": "高血压 10 年"}]), \
          patch.object(g.settings, "tool_node_enabled", True), \
          patch.object(g.settings, "long_term_memory_enabled", True), \
          patch.object(g.settings, "human_review_enabled", False):
         graph = g.build_graph()
+        # user_id 必须在初始 state 里：T57 起 node_recall / node_remember 拿不到
+        # user_id 就静默跳过（fail-closed），不给的话这两步都不会出现在 trace 里
         _ev, trace = await run(graph,
                                {"question": "我 70 公斤 175 厘米，BMI 多少",
-                                "history": [], "trace": []},
+                                "history": [], "trace": [], "user_id": "1"},
                                g.thread_config(880501))
     steps = steps_of(trace)
     check("图能跑通且 trace 含「长期记忆」", "长期记忆" in steps, str(steps))
@@ -667,6 +672,151 @@ async def t_tool_and_memory_in_graph():
     check("顺序：长期记忆 → 计算工具（recall 在 tool 之前）",
           steps.index("长期记忆") < steps.index("计算工具"), str(steps))
     check("记忆写入在最后（收尾才写）", steps[-1] == "记忆写入", str(steps))
+
+
+# ============================================================================
+# 阶段六 Step 0 / P1：节点耗时打点 + 辅助节点独立预算
+# ============================================================================
+async def t_step0_timing_and_aux_budget():
+    print("== ⑥-1 节点类别：内部调 LLM 的必须归 llm_aux ==")
+    # P1 之前 route / tool 被误标成纯工具类，于是拿到了和 retrieve 一样的重试次数 ——
+    # 这不影响正确性，但会让"按类别给预算"在它们身上完全失效。
+    check("rewrite 归 llm_aux", g._NODE_KINDS["rewrite"] == g._KIND_LLM_AUX)
+    check("route 归 llm_aux（内部调 source_router）", g._NODE_KINDS["route"] == g._KIND_LLM_AUX,
+          g._NODE_KINDS["route"])
+    check("tool 归 llm_aux（内部调 compute_for_question）", g._NODE_KINDS["tool"] == g._KIND_LLM_AUX,
+          g._NODE_KINDS["tool"])
+    check("grade 归 llm_aux", g._NODE_KINDS["grade"] == g._KIND_LLM_AUX)
+    check("ground_check 归 llm_aux", g._NODE_KINDS["ground_check"] == g._KIND_LLM_AUX)
+    check("remember 归 llm_aux", g._NODE_KINDS["remember"] == g._KIND_LLM_AUX)
+    for name in ("retrieve", "rerank", "recall"):
+        check(f"{name} 归纯工具类（零 LLM）", g._NODE_KINDS[name] == g._KIND_TOOL)
+    for name in ("generate", "chat", "insufficient"):
+        check(f"{name} 归流式类", g._NODE_KINDS[name] == g._KIND_LLM_STREAM)
+
+    print("== ⑥-2 辅助节点取 aux 次数，其余取通用次数 ==")
+    with patch.object(g.settings, "node_retry_enabled", True), \
+         patch.object(g.settings, "node_retry_aux_max_attempts", 2), \
+         patch.object(g.settings, "node_retry_max_attempts", 5):
+        check("llm_aux 取 node_retry_aux_max_attempts",
+              g._retry_policy_for(g._KIND_LLM_AUX).max_attempts == 2,
+              str(g._retry_policy_for(g._KIND_LLM_AUX).max_attempts))
+        check("纯工具类取 node_retry_max_attempts",
+              g._retry_policy_for(g._KIND_TOOL).max_attempts == 5)
+        check("流式节点恒不挂重试", g._retry_policy_for(g._KIND_LLM_STREAM) is None)
+    with patch.object(g.settings, "node_retry_enabled", False):
+        check("总开关关掉 → llm_aux 也不挂", g._retry_policy_for(g._KIND_LLM_AUX) is None)
+
+    print("== ⑥-3 _timed：只记一笔耗时，不改动 fn 的任何行为 ==")
+    out = g._timed("demo", lambda s: {"trace": []})({})
+    check("dict 返回被追加 node_timings",
+          isinstance(out.get("node_timings"), list)
+          and out["node_timings"][0]["node"] == "demo"
+          and isinstance(out["node_timings"][0]["ms"], int), str(out))
+    check("原有字段不丢", out["trace"] == [])
+
+    out2 = g._timed("demo2", lambda s: {"node_timings": [{"node": "x", "ms": 1}]})({})
+    check("已有列表就地追加，不覆盖",
+          [e["node"] for e in out2["node_timings"]] == ["x", "demo2"], str(out2))
+
+    out3 = g._timed("intent", lambda s: {"node_timings": g.TRACE_RESET})({})
+    check("重置哨兵赢（入口节点不该被追加耗时）", out3["node_timings"] == g.TRACE_RESET, str(out3))
+
+    cmd = Command(goto="route", update={"trace": []})
+    out4 = g._timed("demo3", lambda s: cmd)({})
+    check("Command 的 goto 未被破坏", out4 is cmd and out4.goto == "route", str(out4.goto))
+    check("Command 的 update 里追加了耗时",
+          out4.update["node_timings"][0]["node"] == "demo3", str(out4.update))
+
+    check("非 dict 返回原样透传", g._timed("demo4", lambda s: "x")({}) == "x")
+
+    def _boom(_s):
+        raise ValueError("业务异常")
+
+    try:
+        g._timed("demo5", _boom)({})
+        check("异常原样抛出（计时层不得吞掉）", False, "没有抛出")
+    except ValueError:
+        check("异常原样抛出（计时层不得吞掉）", True)
+
+    print("== ⑥-4 入口节点重置 node_timings（否则面板越滚越长）==")
+    reset = g.node_classify_intent({"question": "你好", "history": [], "trace": []})
+    check("reset 里带 node_timings 哨兵", reset.get("node_timings") == g.TRACE_RESET,
+          str(reset.get("node_timings")))
+
+    print("== ⑥-5 图级：跑过的节点都留了一笔耗时 ==")
+    with patch_graph(), \
+         patch("app.rag_chain.get_generation_chain", chain_ok), \
+         patch("app.rag_chain.get_insufficient_chain", chain_ok), \
+         patch("app.rag_chain.get_chat_chain", chain_ok):
+        graph = g.build_graph()
+        timings: list[dict] = []
+        async for chunk in graph.astream(
+            {"question": "戈谢病怎么治", "history": [], "trace": []},
+            config=g.thread_config(880601), stream_mode="updates",
+        ):
+            if not isinstance(chunk, dict):
+                continue
+            for _n, update in chunk.items():
+                if isinstance(update, dict) and isinstance(update.get("node_timings"), list):
+                    timings.extend(update["node_timings"])
+    names = [t["node"] for t in timings]
+    check("子图节点也留了耗时（rewrite/route/retrieve/rerank）",
+          all(n in names for n in ("rewrite", "route", "retrieve", "rerank")), str(names))
+    check("父图后续节点留了耗时（generate）", "generate" in names, str(names))
+    check("入口 intent 刻意不计时（纯规则，无观测价值）", "intent" not in names, str(names))
+    check("耗时都是非负整数",
+          all(isinstance(t["ms"], int) and t["ms"] >= 0 for t in timings), str(timings))
+
+    print("== ⑥-6 timings 事件：sources 之前推一次；澄清轮也要推 ==")
+
+    class _FakeInterrupt:
+        value = {"type": "clarification_request", "message": "请补充信息", "top_score": 0.1}
+
+    class _FakeGraph:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        async def astream(self, graph_input, config=None, stream_mode=None):
+            for c in self._chunks:
+                yield c
+
+    async def _graph_ok():
+        return _FakeGraph([
+            ("updates", {"rewrite": {"node_timings": [{"node": "rewrite", "ms": 12}],
+                                     "trace": [{"step": "查询改写"}]}}),
+            ("updates", {"generate": {"node_timings": [{"node": "generate", "ms": 340}],
+                                      "answer": "回答", "sources": []}}),
+        ])
+
+    async def _graph_interrupt():
+        return _FakeGraph([
+            ("updates", {"rewrite": {"node_timings": [{"node": "rewrite", "ms": 7}],
+                                     "trace": [{"step": "查询改写"}]}}),
+            ("updates", {"__interrupt__": [_FakeInterrupt()]}),
+        ])
+
+    with patch("app.graph.get_graph", _graph_ok):
+        payloads = [json.loads(p) async for p in g._astream_run(
+            {"question": "q", "history": [], "trace": []}, None)]
+    types = [p["type"] for p in payloads]
+    t_evts = [p for p in payloads if p["type"] == "timings"]
+    check("恰好一条 timings 事件", len(t_evts) == 1, str(types))
+    check("timings 排在 sources 之前",
+          types.index("timings") < types.index("sources"), str(types))
+    check("timings 带两个节点的耗时",
+          {d["node"] for d in t_evts[0]["data"]} == {"rewrite", "generate"},
+          str(t_evts[0]["data"]) if t_evts else "无事件")
+
+    with patch("app.graph.get_graph", _graph_interrupt):
+        payloads2 = [json.loads(p) async for p in g._astream_run(
+            {"question": "q", "history": [], "trace": []}, None)]
+    types2 = [p["type"] for p in payloads2]
+    check("澄清轮有 clarification_request", "clarification_request" in types2, str(types2))
+    check("澄清轮不推 sources（会与流中断检测打架）", "sources" not in types2, str(types2))
+    check("澄清轮仍推 timings（否则澄清轮永远量不到耗时）", "timings" in types2, str(types2))
+    check("澄清轮 timings 在 clarification_request 之后",
+          types2.index("clarification_request") < types2.index("timings"), str(types2))
 
 
 async def main():
@@ -679,6 +829,8 @@ async def main():
     await t_medical_tool()
     print()
     await t_tool_and_memory_in_graph()
+    print()
+    await t_step0_timing_and_aux_budget()
 
     print("\n离线自测完成。")
     if _FAILED:

@@ -75,3 +75,17 @@ export function formatDuration(fromIso?: string | null, toIso?: string | null): 
   if (sec < 60) return `${sec} 秒`
   return `${Math.floor(sec / 60)}分${sec % 60}秒`
 }
+
+/**
+ * 毫秒级精确用时格式化（供本轮实时计时器与完成态「本轮用时」徽章使用）。
+ * 例如：850ms → `0.9 秒`，4230ms → `4.2 秒`，72400ms → `1分12.4秒`。
+ */
+export function formatElapsedMs(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return ''
+  const sec = ms / 1000
+  if (sec < 0.1) return '0.1 秒'
+  if (sec < 60) return `${sec.toFixed(1)} 秒`
+  const mins = Math.floor(sec / 60)
+  const rem = sec - mins * 60
+  return `${mins}分${rem.toFixed(1)}秒`
+}

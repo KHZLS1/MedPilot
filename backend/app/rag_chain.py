@@ -19,7 +19,70 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
 from .config import settings
-from .llm import get_llm
+from .llm import get_aux_llm, get_llm
+
+
+# ============================================================================
+# Prompt & 模型热配置（阶段七）
+# ============================================================================
+# 上面的常量是**默认值**；管理端保存到 `ai_settings` 的文本与模型参数优先。
+# 三条链按 (类型, Prompt 文本, ai_config 版本) 缓存，并向 ai_config 注册失效钩子：
+# 无论是改 Prompt 还是改模型/地址/密钥/温度，下一次调用都会重建对应生成链。
+_PROMPT_CHAIN_CACHE: dict[tuple[str, str, tuple[int, str]], object] = {}
+_PROMPT_CHAIN_CACHE_MAX = 16
+_groundedness_chain = None
+_groundedness_chain_version: tuple[int, str] | None = None
+_evidence_grade_chain = None
+_evidence_grade_chain_version: tuple[int, str] | None = None
+
+
+def clear_chain_caches() -> None:
+    """清空所有热配置相关的 LCEL 链缓存（ai_config 变更时自动触发）。"""
+    global _groundedness_chain, _groundedness_chain_version
+    global _evidence_grade_chain, _evidence_grade_chain_version
+    _PROMPT_CHAIN_CACHE.clear()
+    _groundedness_chain = None
+    _groundedness_chain_version = None
+    _evidence_grade_chain = None
+    _evidence_grade_chain_version = None
+
+
+try:
+    from .ai_config import register_invalidation_hook as _register_cfg_hook
+
+    _register_cfg_hook(clear_chain_caches)
+except Exception:
+    pass
+
+
+def _config_version() -> tuple[int, str]:
+    try:
+        from .ai_config import get_llm_scope_key, get_version
+
+        return get_version(), get_llm_scope_key()
+    except Exception:
+        return 0, "global"
+
+
+def _prompt_for(key: str, default: str) -> str:
+    """读取 Prompt 覆盖值；任何异常都回退代码常量（fail-open）。"""
+    try:
+        from .ai_config import get_value
+
+        return get_value(key, default) or default
+    except Exception:
+        return default
+
+
+def _cached_chain(kind: str, prompt_text: str, builder):
+    key = (kind, prompt_text, _config_version())
+    chain = _PROMPT_CHAIN_CACHE.get(key)
+    if chain is None:
+        if len(_PROMPT_CHAIN_CACHE) >= _PROMPT_CHAIN_CACHE_MAX:
+            _PROMPT_CHAIN_CACHE.clear()
+        chain = builder(prompt_text)
+        _PROMPT_CHAIN_CACHE[key] = chain
+    return chain
 # 医疗专属 Prompt - 关键！约束 LLM 行为
 MEDICAL_PROMPT = """你是一名严谨、专业的医学助手。请仅基于【医学资料】回答用户的医疗问题。
 
@@ -234,25 +297,23 @@ def retrieve(question: str, history: list[dict] | None = None) -> tuple[list[Doc
     )
 
 
-def build_generation_chain():
+def build_generation_chain(prompt_text: str | None = None):
     """构建生成链（不含检索）：{context, question, user_statement} -> 文本
 
     被 graph.node_generate 复用；retrieve() 由检索子图单独负责，链内不重复检索。
+    `prompt_text` 由调用方传入热配置后的 Prompt；不传则用代码常量（评估脚本兼容）。
     """
     llm = get_llm()
-    prompt = ChatPromptTemplate.from_template(MEDICAL_PROMPT)
+    prompt = ChatPromptTemplate.from_template(prompt_text or MEDICAL_PROMPT)
     return prompt | llm | StrOutputParser()
 
 
-# 单例
-_chain = None
-
-
 def get_generation_chain():
-    global _chain
-    if _chain is None:
-        _chain = build_generation_chain()
-    return _chain
+    return _cached_chain(
+        "medical",
+        _prompt_for("prompt.medical", MEDICAL_PROMPT),
+        build_generation_chain,
+    )
 
 
 # ============================================================================
@@ -276,21 +337,19 @@ CHAT_PROMPT = """你是一名医学助手，正在和用户进行多轮对话。
 直接输出回应内容，不要任何前缀、标题或解释。"""
 
 
-def build_chat_chain():
+def build_chat_chain(prompt_text: str | None = None):
     """闲聊生成链：{history, question} -> 短回应（不检索、不带引用）"""
     llm = get_llm()
-    prompt = ChatPromptTemplate.from_template(CHAT_PROMPT)
+    prompt = ChatPromptTemplate.from_template(prompt_text or CHAT_PROMPT)
     return prompt | llm | StrOutputParser()
 
 
-_chat_chain = None
-
-
 def get_chat_chain():
-    global _chat_chain
-    if _chat_chain is None:
-        _chat_chain = build_chat_chain()
-    return _chat_chain
+    return _cached_chain(
+        "chat",
+        _prompt_for("prompt.chat", CHAT_PROMPT),
+        build_chat_chain,
+    )
 
 
 # ============================================================================
@@ -330,21 +389,19 @@ INSUFFICIENT_PROMPT = """你是一名严谨、专业的医学助手。
 【回答】"""
 
 
-def build_insufficient_chain():
+def build_insufficient_chain(prompt_text: str | None = None):
     """证据不足兜底链：{situation, history, question} -> 文本（禁引用编号）"""
     llm = get_llm()
-    prompt = ChatPromptTemplate.from_template(INSUFFICIENT_PROMPT)
+    prompt = ChatPromptTemplate.from_template(prompt_text or INSUFFICIENT_PROMPT)
     return prompt | llm | StrOutputParser()
 
 
-_insufficient_chain = None
-
-
 def get_insufficient_chain():
-    global _insufficient_chain
-    if _insufficient_chain is None:
-        _insufficient_chain = build_insufficient_chain()
-    return _insufficient_chain
+    return _cached_chain(
+        "insufficient",
+        _prompt_for("prompt.insufficient", INSUFFICIENT_PROMPT),
+        build_insufficient_chain,
+    )
 
 
 # ============================================================================
@@ -371,19 +428,21 @@ GROUNDEDNESS_PROMPT = """你是一个医学回答的事实核查员。
 
 
 def build_groundedness_chain():
-    """忠实性核查链：{context, answer} -> JSON 数组字符串（L2，非流式）"""
-    llm = get_llm(temperature=0)
+    """忠实性核查链：{context, answer} -> JSON 数组字符串（L2，非流式）
+
+    走 `get_aux_llm`：失败即"跳过校验"（fail-open），不该占用生成链的长超时。
+    """
+    llm = get_aux_llm(temperature=0)
     prompt = ChatPromptTemplate.from_template(GROUNDEDNESS_PROMPT)
     return prompt | llm | StrOutputParser()
 
 
-_groundedness_chain = None
-
-
 def get_groundedness_chain():
-    global _groundedness_chain
-    if _groundedness_chain is None:
+    global _groundedness_chain, _groundedness_chain_version
+    ver = _config_version()
+    if _groundedness_chain is None or _groundedness_chain_version != ver:
         _groundedness_chain = build_groundedness_chain()
+        _groundedness_chain_version = ver
     return _groundedness_chain
 
 
@@ -451,19 +510,22 @@ EVIDENCE_GRADE_PROMPT = """你是一个医学资料检索质量评审员。
 
 
 def build_evidence_grade_chain():
-    """证据分级链：{question, context} -> JSON 对象字符串（非流式）"""
-    llm = get_llm(temperature=settings.evidence_grade_temperature)
+    """证据分级链：{question, context} -> JSON 对象字符串（非流式）
+
+    走 `get_aux_llm`：这是 ④ 的核心开销，也是"每轮 +1 次调用"里最需要压住
+    尾延迟的一个 —— 它失败即按"资料够用"放行（fail-open）。
+    """
+    llm = get_aux_llm(temperature=settings.evidence_grade_temperature)
     prompt = ChatPromptTemplate.from_template(EVIDENCE_GRADE_PROMPT)
     return prompt | llm | StrOutputParser()
 
 
-_evidence_grade_chain = None
-
-
 def get_evidence_grade_chain():
-    global _evidence_grade_chain
-    if _evidence_grade_chain is None:
+    global _evidence_grade_chain, _evidence_grade_chain_version
+    ver = _config_version()
+    if _evidence_grade_chain is None or _evidence_grade_chain_version != ver:
         _evidence_grade_chain = build_evidence_grade_chain()
+        _evidence_grade_chain_version = ver
     return _evidence_grade_chain
 
 
@@ -500,12 +562,17 @@ async def stream_answer(
     question: str,
     history: list[dict] | None = None,
     config: dict | None = None,
+    user_id=None,
+    patient_profile: str = "",
+    attachment_context: str = "",
 ) -> AsyncIterator[str]:
     """流式问答生成器：全程走 LangGraph（意图分流 + 检索子图 + 生成节点）
 
     实现在 app.graph.astream_answer()，这里只做转发，保持 main.py 的调用方式不变。
     config 为 LangGraph thread 配置（conversation_id → thread_id），checkpointer
     开启时必传，由 main.py 组装。
+    user_id（T57）供长期记忆按用户分桶，同样由 main.py 在进生成器前取好传入
+    （session 在流迭代时已关闭，生成器内再读 user.id 会 DetachedInstanceError）。
 
     yield 顺序:
       1. {"type": "rewrite", "data": "..."}  改写后的检索词（仅医学路径有）
@@ -522,5 +589,12 @@ async def stream_answer(
     """
     from .graph import astream_answer   # 延迟导入，避免与 graph 循环依赖
 
-    async for payload in astream_answer(question, history, config=config):
+    async for payload in astream_answer(
+        question,
+        history,
+        config=config,
+        user_id=user_id,
+        patient_profile=patient_profile,
+        attachment_context=attachment_context,
+    ):
         yield payload

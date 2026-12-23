@@ -15,6 +15,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.config import settings
+from app.history_context import estimate_tokens, prepare_history
 from app.query_rewriter import (
     _OLDER_SUMMARY_ITEM_CHARS,
     _OLDER_SUMMARY_MAX_ITEMS,
@@ -128,6 +129,42 @@ def case_6_custom_window():
           out)
 
 
+def case_7_token_budget_and_recall():
+    print("== 7. 按轮预算、增量摘要和原文回查 ==")
+    history = [
+        {"id": i, **message}
+        for i, message in enumerate(
+            _turn("三天前开始咳嗽。没有发热。", "咳嗽相关内容。" * 10)
+            + _turn("更正，咳嗽从昨天开始。", "已了解。" * 15)
+            + _turn("今天仍然咳嗽。", "请补充相关信息。" * 7), start=1
+        )
+    ]
+    budget = {"recent_budget": 90, "archive_budget": 100}
+    packed, summary, cursor = prepare_history(history[:4], "还有什么", [], 0, **budget)
+    check("最早一轮滑出窗口，摘要只记录用户且保留否定",
+          cursor == 2 and {entry["id"] for entry in summary} == {1}
+          and any(entry["kind"] == "否定" for entry in summary))
+    packed, summary, cursor = prepare_history(history, "之前咳嗽是哪天开始的？", summary, cursor, **budget)
+    rendered = format_history(packed)
+    check("摘要游标前进，最近一轮完整保留",
+          cursor == 4 and [item["id"] for item in packed[-2:]] == [5, 6])
+    check("查询旧细节时带入原文及更正",
+          "历史原文 #3" in rendered and "更正" in rendered)
+    check("格式化上下文遵守总预算", estimate_tokens(rendered) <= 190)
+    _, repeated, unchanged = prepare_history(history, "还有什么", summary, cursor, **budget)
+    check("重复构建不累加历史摘要", unchanged == cursor and repeated == summary)
+    packed, _, _ = prepare_history(history, "之前说了什么", summary, cursor,
+                                    recent_budget=90, archive_budget=0)
+    check("关闭摘要时仅保留近期轮次", [entry["id"] for entry in packed] == [5, 6])
+    short_turns = [
+        {"id": i, **message}
+        for i, message in enumerate(_turn("问题", "回答") * 4, start=1)
+    ]
+    packed, _, _ = prepare_history(short_turns, "继续", [], 0, **budget)
+    check("预算内的 8 条消息不会被旧窗口二次裁剪",
+          format_history(packed) == _format_recent(short_turns))
+
+
 def main():
     case_1_short_history_unchanged()
     case_2_truncation_adds_summary()
@@ -135,12 +172,13 @@ def main():
     case_4_dedupe_and_empty()
     case_5_switch_off()
     case_6_custom_window()
+    case_7_token_budget_and_recall()
 
     print()
     if _FAILED:
         print(f"FAILED {len(_FAILED)} 项: {_FAILED}")
         return 1
-    print("全绿：历史摘要只在截断时生效，未截断输出逐字不变。")
+    print("全绿：旧策略、token 预算、增量摘要和原文回查。")
     return 0
 
 

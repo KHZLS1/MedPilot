@@ -1,7 +1,7 @@
 import { useMemo, useEffect } from 'react'
 import Icon from './Icon'
 import CopyButton from './CopyButton'
-import type { Source } from '../api/chat'
+import { hasPatientProfile, type PatientProfile, type Source } from '../api/chat'
 
 export interface SummaryMessage {
   role: 'user' | 'assistant'
@@ -13,6 +13,7 @@ export interface SummaryMessage {
 interface CaseSummaryModalProps {
   conversationTitle: string
   messages: SummaryMessage[]
+  patientProfile?: PatientProfile | null
   onClose: () => void
 }
 
@@ -29,6 +30,7 @@ function cleanText(t: string): string {
 export default function CaseSummaryModal({
   conversationTitle,
   messages,
+  patientProfile,
   onClose,
 }: CaseSummaryModalProps) {
   // 键盘 Esc 关闭
@@ -98,6 +100,32 @@ export default function CaseSummaryModal({
     }
   }, [messages, conversationTitle])
 
+  const profileLines = useMemo(() => {
+    if (!hasPatientProfile(patientProfile) || !patientProfile) return []
+    const lines: string[] = []
+    const basic: string[] = []
+    if (patientProfile.sex) basic.push(`性别：${patientProfile.sex}`)
+    if (patientProfile.age != null) basic.push(`年龄：${patientProfile.age}岁`)
+    if (patientProfile.height_cm && patientProfile.weight_kg) {
+      const bmi = patientProfile.weight_kg / Math.pow(patientProfile.height_cm / 100, 2)
+      basic.push(`身高/体重：${patientProfile.height_cm}cm / ${patientProfile.weight_kg}kg（BMI ${bmi.toFixed(1)}）`)
+    }
+    if (basic.length > 0) lines.push(basic.join('，'))
+    if (patientProfile.chronic_conditions.length > 0) {
+      lines.push(`既往慢病史：${patientProfile.chronic_conditions.join('、')}`)
+    }
+    if (patientProfile.allergies.length > 0) {
+      lines.push(`过敏史：${patientProfile.allergies.join('、')}`)
+    }
+    if (patientProfile.medications.trim()) {
+      lines.push(`长期/近期用药：${patientProfile.medications.trim()}`)
+    }
+    if (patientProfile.other_history.trim()) {
+      lines.push(`其他临床病史：${patientProfile.other_history.trim()}`)
+    }
+    return lines
+  }, [patientProfile])
+
   // 组装格式化 Markdown / 文本
   const fullReportText = useMemo(() => {
     return [
@@ -105,6 +133,9 @@ export default function CaseSummaryModal({
       `**咨询主题**：${conversationTitle || '健康咨询'}`,
       `**生成时间**：${summary.generatedTime}`,
       `**建议挂号科室**：${summary.recommendedDept}`,
+      ...(profileLines.length > 0
+        ? [``, `### 患者基本情况与临床病史`, ...profileLines.map((l) => `- ${l}`)]
+        : []),
       ``,
       `---`,
       ``,
@@ -129,7 +160,7 @@ export default function CaseSummaryModal({
       `---`,
       `⚠️ 免责声明：本小结由 AI 辅助根据对话信息生成，仅供患者就诊时与执业医师沟通参考，不能替代医师执业诊断与处方。`,
     ].join('\n')
-  }, [conversationTitle, summary])
+  }, [conversationTitle, summary, profileLines])
 
   function handlePrint() {
     window.print()
@@ -163,6 +194,20 @@ export default function CaseSummaryModal({
               <span className="summary-badge summary-badge-soft">参考资料：{summary.allSources.length} 篇</span>
             </div>
           </div>
+
+          {profileLines.length > 0 && (
+            <div className="summary-section">
+              <div className="summary-section-label">
+                <span className="soap-tag">H</span>
+                <span>患者基本情况与临床病史（History）</span>
+              </div>
+              <ul className="summary-plan-list">
+                {profileLines.map((line, idx) => (
+                  <li key={idx}>{line}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           <div className="summary-section">
             <div className="summary-section-label">

@@ -18,11 +18,16 @@
 退出码 0 = 全绿。
 """
 import asyncio
+import os
 import sys
 from contextlib import suppress
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+# 离线单测兜底（与 CI 环境变量双保险）：main.py 在 import 期执行 assert_auth_configured()
+os.environ.setdefault("DATABASE_URL", "mysql+pymysql://ci:ci@127.0.0.1:3306/medical_rag_ci")
+os.environ.setdefault("AUTH_JWT_SECRET", "test-secret-0123456789abcdef")
 
 import app.main as m
 

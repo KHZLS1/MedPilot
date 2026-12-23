@@ -9,6 +9,7 @@
 // 同形状，所以前端两条路径共用同一套渲染代码。
 
 import fallback from '../data/dashboard-fallback.json'
+import { apiFetch } from './client'
 
 export interface DeptCount {
   department: string
@@ -88,10 +89,16 @@ export interface OverviewResult {
  *
  * 不抛异常 —— 调用方只有"渲染"一件事要做，多一条 catch 分支没有意义。
  * 失败信息通过 live=false 传达，由界面负责标注数据来源。
+ *
+ * ⚠️ 该接口归 admin（阶段五）。无人值守设备靠 `VITE_ADMIN_TOKEN` 过校验，
+ * 没配又没登录时会落到 401/403 → 走下面的兜底快照，大屏不会白屏。
  */
 export async function fetchOverview(top = 10): Promise<OverviewResult> {
   try {
-    const res = await fetch(`/api/stats/overview?top=${top}`, { cache: 'no-store' })
+    const res = await apiFetch(`/api/stats/overview?top=${top}`, {
+      cache: 'no-store',
+      kioskToken: true,
+    })
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const data = (await res.json()) as DashboardOverview
     if (!data?.corpus) throw new Error('返回体缺少 corpus 字段')

@@ -47,6 +47,13 @@ FlagEmbedding==1.4.2
 # ===== LLM =====
 openai==3.3.1
 
+# ===== 用户鉴权（阶段五 / T57）=====
+# bcrypt 直接用，**不要引入 passlib**：passlib 1.7.4 与 bcrypt>=4.1 不兼容
+# （它去读 bcrypt.__about__.__version__，4.x 已删掉该属性，会刷 trapped error）。
+# pyjwt 用于签发/校验 access token（HS256）。
+bcrypt==4.2.1
+pyjwt==2.9.0
+
 # ===== 工具 =====
 # 数值计算（scripts/eval_rag.py 的相似度/覆盖率等指标依赖）
 numpy==1.26.4
@@ -54,3 +61,9 @@ tqdm==4.66.4
 
 # ===== 分词（评估脚本 compute_coverage 用；BM25 已改为 Milvus 服务端） =====
 jieba==0.42.1
+
+# ===== 文档解析与多模态图片/扫描 PDF 处理 =====
+pypdf==5.1.0
+docx2txt==0.8
+pymupdf>=1.24.0
+pillow>=10.0.0

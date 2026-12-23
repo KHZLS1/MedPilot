@@ -71,13 +71,17 @@ def _resolve_weights(bm25_weight, vector_weight):
 @lru_cache(maxsize=1)
 def get_embedder() -> HuggingFaceEmbeddings:
     """返回 Embedding 单例（首次加载会下载模型，约 1.3GB）"""
+    device = settings.embedding_device
+    model_kwargs: dict = {
+        "device": device,
+        "local_files_only": True,  # 强制离线加载（不联网检查更新）
+    }
+    # FP16 仅在 CUDA 上提速；CPU 上强行启用 float16 反而变慢或不被部分算子支持
+    if device.startswith("cuda"):
+        model_kwargs["model_kwargs"] = {"dtype": "float16"}
     emb = HuggingFaceEmbeddings(
         model_name=settings.embedding_model,
-        model_kwargs={
-            "device": settings.embedding_device,
-            "model_kwargs": {"dtype": "float16"},  # FP16 提速约一倍
-            "local_files_only": True,              # 强制离线加载（不联网检查更新）
-        },
+        model_kwargs=model_kwargs,
         encode_kwargs={
             "normalize_embeddings": True,   # bge 推荐归一化
             "batch_size": 128,
@@ -94,6 +98,20 @@ def get_milvus_client() -> MilvusClient:
     client = MilvusClient(uri=settings.milvus_uri)
     client.load_collection(settings.milvus_collection)
     return client
+
+
+def reset_milvus_client() -> None:
+    """清理缓存的 Milvus 连接单例（服务端重启/断连后可自动重连）。"""
+    get_milvus_client.cache_clear()
+
+
+def _with_milvus_reconnect(fn):
+    """执行一次 Milvus 操作；连接异常时清缓存重连再试一次。"""
+    try:
+        return fn(get_milvus_client())
+    except Exception:
+        reset_milvus_client()
+        return fn(get_milvus_client())
 
 
 def _hits_to_documents(hits: list[dict], mode: str) -> list[Document]:
@@ -135,30 +153,33 @@ def hybrid_search(
         return []
 
     bm25_weight, vector_weight = _resolve_weights(bm25_weight, vector_weight)
-
-    client = get_milvus_client()
     collection = settings.milvus_collection
 
     # ---- 单路检索：不需要 ranker ----
     if mode == "bm25":
-        results = client.search(
-            collection_name=collection,
-            data=[query],                       # 原文交给服务端做 BM25 分词打分
-            anns_field=SPARSE_FIELD,
-            search_params={"metric_type": "BM25"},
-            limit=k,
-            output_fields=OUTPUT_FIELDS,
+        results = _with_milvus_reconnect(
+            lambda client: client.search(
+                collection_name=collection,
+                data=[query],  # 原文交给服务端做 BM25 分词打分
+                anns_field=SPARSE_FIELD,
+                search_params={"metric_type": "BM25"},
+                limit=k,
+                output_fields=OUTPUT_FIELDS,
+            )
         )
         return _hits_to_documents(results[0] if results else [], mode)
 
     if mode == "vector":
-        results = client.search(
-            collection_name=collection,
-            data=[get_embedder().embed_query(query)],
-            anns_field=VECTOR_FIELD,
-            search_params={"metric_type": "IP"},
-            limit=k,
-            output_fields=OUTPUT_FIELDS,
+        query_vec = get_embedder().embed_query(query)
+        results = _with_milvus_reconnect(
+            lambda client: client.search(
+                collection_name=collection,
+                data=[query_vec],
+                anns_field=VECTOR_FIELD,
+                search_params={"metric_type": "IP"},
+                limit=k,
+                output_fields=OUTPUT_FIELDS,
+            )
         )
         return _hits_to_documents(results[0] if results else [], mode)
 
@@ -167,6 +188,7 @@ def hybrid_search(
 
     # ---- 混合检索：两路召回 + 融合排序 ----
     # 注意：ranker 的权重顺序必须与 reqs 的顺序一致
+    query_vec = get_embedder().embed_query(query)
     reqs = [
         AnnSearchRequest(
             data=[query],
@@ -175,7 +197,7 @@ def hybrid_search(
             limit=k,
         ),
         AnnSearchRequest(
-            data=[get_embedder().embed_query(query)],
+            data=[query_vec],
             anns_field=VECTOR_FIELD,
             param={"metric_type": "IP"},
             limit=k,
@@ -190,12 +212,14 @@ def hybrid_search(
     # 融合后多留一些候选给 Reranker 精排（两路检索各召回 k 条，去重前最多 2k）
     fusion_limit = min(k * 2, 50)
 
-    results = client.hybrid_search(
-        collection_name=collection,
-        reqs=reqs,
-        ranker=ranker,
-        limit=fusion_limit,
-        output_fields=OUTPUT_FIELDS,
+    results = _with_milvus_reconnect(
+        lambda client: client.hybrid_search(
+            collection_name=collection,
+            reqs=reqs,
+            ranker=ranker,
+            limit=fusion_limit,
+            output_fields=OUTPUT_FIELDS,
+        )
     )
     return _hits_to_documents(results[0] if results else [], mode)
 
@@ -273,7 +297,6 @@ def add_documents(documents: list[Document], batch_size: int = 200) -> int:
     if not documents:
         return 0
 
-    client = get_milvus_client()
     embedder = get_embedder()
     collection = settings.milvus_collection
     total = 0
@@ -289,11 +312,13 @@ def add_documents(documents: list[Document], batch_size: int = 200) -> int:
             }
             for d, vector in zip(batch, vectors)
         ]
-        client.insert(collection_name=collection, data=rows)
+        _with_milvus_reconnect(
+            lambda client, data=rows: client.insert(collection_name=collection, data=data)
+        )
         total += len(rows)
 
     # 落盘，保证写入后立即可被检索到
-    client.flush(collection)
+    _with_milvus_reconnect(lambda client: client.flush(collection))
     return total
 
 
@@ -314,12 +339,16 @@ def delete_documents_by_filename(filename: str, flush: bool = True) -> int:
     if not filename:
         return 0
 
-    client = get_milvus_client()
     collection = settings.milvus_collection
     expr = f'metadata["filename"] == "{_escape_filter_value(filename)}"'
-    result = client.delete(collection_name=collection, filter=expr)
-    if flush:
-        client.flush(collection)
+
+    def _do_delete(client: MilvusClient):
+        res = client.delete(collection_name=collection, filter=expr)
+        if flush:
+            client.flush(collection)
+        return res
+
+    result = _with_milvus_reconnect(_do_delete)
     if isinstance(result, dict):
         return int(result.get("delete_count", 0) or 0)
     return 0

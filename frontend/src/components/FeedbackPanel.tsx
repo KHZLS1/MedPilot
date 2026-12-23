@@ -77,7 +77,7 @@ export default function FeedbackPanel({ onClose }: { onClose: () => void }) {
       message_id: it.message_id,
       prompt: it.question,
       chosen: it.corrected_answer || undefined,
-      rejected: it.answer_head,
+      rejected: it.answer_full || it.answer_head,
       audit_status: statusMap[it.feedback_id] || 'pending',
       comment: it.comment || undefined,
       created_at: it.created_at,
@@ -242,6 +242,19 @@ export default function FeedbackPanel({ onClose }: { onClose: () => void }) {
                   {
                     items.filter(
                       (it) => statusMap[it.feedback_id] === 'accepted',
+                    ).length
+                  }
+                  )
+                </button>
+                <button
+                  type="button"
+                  className={`fb-filter-tab${filterMode === 'ignored' ? ' is-active' : ''}`}
+                  onClick={() => setFilterMode('ignored')}
+                >
+                  已忽略 (
+                  {
+                    items.filter(
+                      (it) => statusMap[it.feedback_id] === 'ignored',
                     ).length
                   }
                   )

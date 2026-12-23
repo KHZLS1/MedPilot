@@ -28,9 +28,20 @@
     慢病史 / 过敏史 / 长期用药。刻意**不收**"这次哪里疼"这类当轮信息 ——
     那是 focus_entity 的活。收进来会让记忆变成"什么都往里塞"，噪音盖过信号。
 
-无鉴权说明
-    当前没有多用户鉴权（T57 未做），所以 namespace 固定为 `("user", "default")`。
-    T57 落地后按 user_id 分 namespace 即可，**存储结构不用动**。
+按用户分 namespace（T57 已落地）
+    namespace 为 `("user", str(user_id))`，每个账号一个桶 —— 记忆里装的是
+    "这个人有什么慢病史、对什么过敏"，跨账号可见就是**病史泄露**，比会话串号更严重。
+
+    ⚠️ **拿不到 user_id 时一律不读也不写**（不是退回公共桶）。曾用过
+    `("user", "default")`，但那是个共享桶：一旦某个调用路径漏传 user_id，
+    所有人的记忆会静默汇到一起。宁可这个功能静默失效，也不要串号。
+
+    ⚠️ 存量数据：`("user","default")` 下的旧条目不会出现在任何用户视角里。
+    `long_term_memory_enabled` 默认 False（config.py），实际影响≈0，故不做搬迁。
+
+    user_id 从哪来：`GraphState.user_id`，由 main.py 在组装初始 state 时写入
+    （见 graph.py 的 `astream_answer`）。节点签名是 `(state)` 拿不到
+    `config["configurable"]`，所以走 state 而不是给 13 个节点加 `config` 参数。
 """
 from __future__ import annotations
 
@@ -38,12 +49,13 @@ import hashlib
 import json
 import re
 import sqlite3
+import threading
 from pathlib import Path
 
 from langgraph.store.sqlite import SqliteStore
 
 from .config import settings
-from .llm import get_llm
+from .llm import get_aux_llm
 
 # 记忆只认这三类；kind 的取值与中文标签
 KIND_LABELS: dict[str, str] = {
@@ -52,28 +64,31 @@ KIND_LABELS: dict[str, str] = {
     "medication": "长期用药",
 }
 
-_NAMESPACE: tuple[str, ...] = ("user", "default")
-
 _store: SqliteStore | None = None
 _conn: sqlite3.Connection | None = None
+_store_lock = threading.RLock()
 
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
 
 def get_store() -> SqliteStore:
-    """SqliteStore 单例（同步）。首次调用建库、建表。
+    """SqliteStore 单例（同步、线程安全）。首次调用建库、建表。
 
     ⚠️ `isolation_level=None` 不能省，理由见模块 docstring。
+    ⚠️ `check_same_thread=False` + `_store_lock` 不能省：LangGraph `astream()`
+       在线程池中调度同步节点（node_recall / node_remember），默认同线程约束会在
+       跨工作线程访问时直接抛 sqlite3.ProgrammingError。
     """
     global _store, _conn
-    if _store is not None:
+    with _store_lock:
+        if _store is not None:
+            return _store
+        db_path = Path(__file__).resolve().parent.parent / settings.long_term_memory_db_path
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        _conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
+        _store = SqliteStore(_conn)
+        _store.setup()
         return _store
-    db_path = Path(__file__).resolve().parent.parent / settings.long_term_memory_db_path
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    _conn = sqlite3.connect(db_path, isolation_level=None)
-    _store = SqliteStore(_conn)
-    _store.setup()
-    return _store
 
 
 # --------------------------------------------------------------------------
@@ -86,46 +101,69 @@ def _make_key(kind: str, text: str) -> str:
     return f"{kind}:{digest}"
 
 
-def remember(kind: str, text: str) -> str | None:
-    """写入一条记忆。kind 非法或文本为空则跳过（返回 None）。"""
+def _ns(user_id) -> tuple[str, ...] | None:
+    """user_id → store namespace。**拿不到就返回 None**（调用方据此跳过）。
+
+    不退回公共桶是有意的：共享桶会让"漏传 user_id"退化成"所有人记忆混在一起"，
+    而那是静默的 —— 只有等某个用户看到别人的病史才会发现。返回 None 让它在
+    源头就停住，症状是"记忆没生效"，比串号容易发现得多。
+    """
+    if user_id is None or str(user_id).strip() == "":
+        return None
+    return ("user", str(user_id))
+
+
+def remember(user_id, kind: str, text: str) -> str | None:
+    """写入一条记忆。无 user_id、kind 非法或文本为空则跳过（返回 None）。"""
+    ns = _ns(user_id)
+    if ns is None:
+        return None
     kind = (kind or "").strip().lower()
     text = (text or "").strip()
     if kind not in KIND_LABELS or not text:
         return None
     text = text[:120]
-    get_store().put(_NAMESPACE, _make_key(kind, text),
-                    {"kind": kind, "text": text})
+    with _store_lock:
+        get_store().put(ns, _make_key(kind, text), {"kind": kind, "text": text})
     return text
 
 
-def recall_items() -> list[dict]:
-    """读出全部记忆，按 kind 排序（顺序稳定，便于断言与展示）。"""
-    items = get_store().search(_NAMESPACE, limit=100)
+def recall_items(user_id) -> list[dict]:
+    """读出该用户的全部记忆，按 kind 排序（顺序稳定，便于断言与展示）。"""
+    ns = _ns(user_id)
+    if ns is None:
+        return []
+    with _store_lock:
+        items = get_store().search(ns, limit=100)
     out = [{"kind": (it.value or {}).get("kind", ""),
             "text": (it.value or {}).get("text", "")} for it in items]
     return sorted([i for i in out if i["kind"] in KIND_LABELS and i["text"]],
                   key=lambda i: (list(KIND_LABELS).index(i["kind"]), i["text"]))
 
 
-def recall_text() -> str:
+def recall_text(user_id) -> str:
     """把记忆拼成一段可注入 prompt 的文本；没有记忆就返回空串。"""
-    return recall()[1]
+    return recall(user_id)[1]
 
 
-def recall() -> tuple[list[dict], str]:
+def recall(user_id) -> tuple[list[dict], str]:
     """一次读全：(条目列表, 注入用文本)。分开返回是为了让 trace 能报出条数。"""
-    items = recall_items()
+    items = recall_items(user_id)
     if not items:
         return [], ""
     lines = [f"- {KIND_LABELS[i['kind']]}：{i['text']}" for i in items]
     return items, "【用户长期病史（跨会话记忆）】\n" + "\n".join(lines)
 
 
-def clear() -> None:
-    """清空全部记忆（测试与"忘记我"类需求用）。"""
-    store = get_store()
-    for it in store.search(_NAMESPACE, limit=1000):
-        store.delete(_NAMESPACE, it.key)
+def clear(user_id) -> None:
+    """清空该用户的全部记忆（测试与"忘记我"类需求用）。"""
+    ns = _ns(user_id)
+    if ns is None:
+        return
+    with _store_lock:
+        store = get_store()
+        for it in store.search(ns, limit=1000):
+            store.delete(ns, it.key)
 
 
 # --------------------------------------------------------------------------
@@ -156,11 +194,25 @@ _EXTRACT_PROMPT = """从下面这一轮医患对话中，提取**长期成立、
 """
 
 
-def extract_memories(question: str, answer: str) -> list[dict]:
-    """调一次 LLM 抽取长期事实。**任何失败都返回 []**（记忆层绝不成为故障点）。"""
+def _extract_memories_core(
+    question: str,
+    answer: str,
+    *,
+    raise_on_llm_error: bool = False,
+) -> list[dict]:
+    prompt = _EXTRACT_PROMPT.format(question=question, answer=(answer or "")[:1500])
     try:
-        prompt = _EXTRACT_PROMPT.format(question=question, answer=(answer or "")[:1500])
-        raw = str(get_llm().invoke(prompt).content)
+        raw = str(
+            get_aux_llm(temperature=0, timeout=settings.llm_memory_timeout_sec)
+            .invoke(prompt)
+            .content
+        )
+    except Exception as e:
+        if raise_on_llm_error:
+            raise
+        print(f"[长期记忆] 抽取失败，跳过本轮记忆: {type(e).__name__}: {e}")
+        return []
+    try:
         text = _FENCE_RE.sub("", raw).strip()
         start, end = text.find("["), text.rfind("]")
         if start < 0 or end <= start:
@@ -178,19 +230,51 @@ def extract_memories(question: str, answer: str) -> list[dict]:
                 out.append({"kind": kind, "text": fact[:120]})
         return out
     except Exception as e:
-        print(f"[长期记忆] 抽取失败，跳过本轮记忆: {type(e).__name__}: {e}")
+        print(f"[长期记忆] 解析失败，跳过本轮记忆: {type(e).__name__}: {e}")
         return []
 
 
-def learn_from_turn(question: str, answer: str) -> list[dict]:
-    """抽一轮 → 写库，返回**新写入**的条目（已存在的会被 key 去重掉，不重复计入）。"""
-    facts = extract_memories(question, answer)
+def extract_memories(question: str, answer: str) -> list[dict]:
+    """调一次 LLM 抽取长期事实。**任何失败都返回 []**（记忆层绝不成为故障点）。
+
+    超时用 `llm_memory_timeout_sec`（5s）而不是通用的 15s：本函数在
+    `ground_check → remember → END` 上，而 `_astream_run` 是**整图跑完**才推
+    sources 与 message_id —— 用户已经看到完整回答，却还要等它跑完才拿到
+    👍/👎 按钮。记忆晚一轮写进去没人会察觉，晚 15s 让按钮不出现则很刺眼。
+    """
+    return _extract_memories_core(question, answer, raise_on_llm_error=False)
+
+
+def _learn_from_turn_core(
+    user_id,
+    question: str,
+    answer: str,
+    *,
+    raise_on_llm_error: bool = False,
+) -> list[dict]:
+    if _ns(user_id) is None:
+        return []
+    facts = _extract_memories_core(question, answer, raise_on_llm_error=raise_on_llm_error)
     if not facts:
         return []
-    before = {(i["kind"], i["text"]) for i in recall_items()}
-    written = []
-    for f in facts:
-        remember(f["kind"], f["text"])
-        if (f["kind"], f["text"]) not in before:
-            written.append(f)
-    return written
+    with _store_lock:
+        before = {(i["kind"], i["text"]) for i in recall_items(user_id)}
+        written = []
+        for f in facts:
+            remember(user_id, f["kind"], f["text"])
+            if (f["kind"], f["text"]) not in before:
+                written.append(f)
+        return written
+
+
+def learn_from_turn(user_id, question: str, answer: str) -> list[dict]:
+    """抽一轮 → 写进该用户的桶，返回**新写入**的条目（已存在的被 key 去重掉）。
+
+    无 user_id 时直接返回 []，**连 LLM 抽取都不做** —— 抽出来也没地方放，
+    白花一次调用。
+    """
+    return _learn_from_turn_core(user_id, question, answer, raise_on_llm_error=False)
+
+
+_DEFAULT_RECALL = recall
+_DEFAULT_LEARN_FROM_TURN = learn_from_turn

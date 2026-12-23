@@ -606,8 +606,30 @@ def evaluate_mode(mode, testset_path=None, bm25_weight=0.3,
 
 
 # ========== Step 6: 权重网格搜索 ==========
-def tune_weights(testset_path=None, k=20):
-    """网格搜索 BM25_WEIGHT 和 VECTOR_WEIGHT 最佳配比"""
+def tune_weights(testset_path=None, k=20, gen=True):
+    """网格搜索 BM25_WEIGHT 和 VECTOR_WEIGHT 最佳配比
+
+    选优准则（2026-11 修正，此前用 avg_similarity 落盘，已被实测证伪）
+    ------------------------------------------------------------------
+    **唯一选优指标是 avg_mrr**。理由：
+      · hit_rate 在本测试集上**无区分度**（11 组权重恒为 0.76）：两路各召回
+        k 条再融合，权重只改排序、几乎不改召回池，所以 hit 对权重不敏感；
+      · similarity / coverage 是**生成侧**指标，与"BM25 权重多少"没有因果
+        链，且 2026-09-22 那次 tune 有 6 组 sim=0 —— 是 generate_answer
+        整组失败被 except 吞掉所致，不是权重的真实效果。
+      · mrr 度量"正确答案排第几"，是权重（纯排序器）唯一能影响的量。
+
+    错误处理（与 evaluate_mode 的分层一致，且**不再静默吞掉**）
+    ------------------------------------------------------------------
+      · 检索失败：本题**全部指标作废**（docs 都没有，hit/mrr 无从谈起），
+        记 n_retrieval_errors；该组非 0 则不进选优（指标分母已失真）。
+      · 生成失败：hit/mrr **保留**（它们是检索侧指标，生成挂了不影响），
+        仅本题 sim/cov 作废，记 n_gen_errors，组结果里显式标出。
+      两类错误的条目都会进 weight_tuning.json，不再悄悄消失。
+
+    gen=False（--no-gen）时跳过 generate_answer：省 题数×11 次 LLM 调用。
+    tune 的目的本来就是选**检索**权重，生成指标不参与选优后只是观测项。
+    """
     if testset_path is None:
         testset_path = EVAL_DIR / "eval_testset.json"
 
@@ -624,21 +646,33 @@ def tune_weights(testset_path=None, k=20):
     for idx, (bm25_w, vec_w) in enumerate(weights, 1):
         print(f"\n[{idx}/{total_w}] BM25={bm25_w} Vector={vec_w}")
         hit_rates, mrrs, sims, covs = [], [], [], []
+        n_retrieval_errors = 0
+        n_gen_errors = 0
 
         for i, item in enumerate(testset, 1):
             question = item["question"]
             ground_truth = item["answer"]
+            # 第一层：检索。失败 ⇒ 本题全废（含 hit/mrr），不能只丢生成指标。
             try:
                 docs, context, _ = retrieve_by_mode(
                     question, "hybrid", bm25_w, vec_w, k
                 )
-                hit_rates.append(compute_hit_rate(docs, ground_truth))
-                mrrs.append(compute_mrr(docs, ground_truth))
+            except Exception as e:
+                n_retrieval_errors += 1
+                print(f"  [{i}] RETRIEVAL ERROR: {e}")
+                continue
+            hit_rates.append(compute_hit_rate(docs, ground_truth))
+            mrrs.append(compute_mrr(docs, ground_truth))
+            if not gen:
+                continue
+            # 第二层：生成。失败只丢本题 sim/cov，hit/mrr 已入账、保留。
+            try:
                 answer = generate_answer(question, context)
                 sims.append(compute_similarity(answer, ground_truth))
                 covs.append(compute_coverage(answer, ground_truth))
             except Exception as e:
-                print(f"  [{i}] ERROR: {e}")
+                n_gen_errors += 1
+                print(f"  [{i}] GEN ERROR: {e}")
 
         r = {
             "bm25_weight": bm25_w,
@@ -647,10 +681,19 @@ def tune_weights(testset_path=None, k=20):
             "avg_mrr": round(float(np.mean(mrrs)), 4) if mrrs else 0,
             "avg_similarity": round(float(np.mean(sims)), 4) if sims else 0,
             "avg_coverage": round(float(np.mean(covs)), 4) if covs else 0,
+            # 显式记录分母与错误数：指标可不可信，看一眼就知道。
+            "n_items": len(testset),
+            "n_retrieval_errors": n_retrieval_errors,
+            "n_gen_errors": n_gen_errors,
         }
+        # 检索侧有失败 ⇒ 分母失真，选优必须跳过本组（见下方 candidates）。
+        r["valid_for_selection"] = (n_retrieval_errors == 0)
         results.append(r)
+        warn = "" if r["valid_for_selection"] else "  ⚠️ 检索失败，不进选优"
         print(f"  hit={r['avg_hit_rate']} mrr={r['avg_mrr']} "
-              f"sim={r['avg_similarity']} cov={r['avg_coverage']}")
+              f"sim={r['avg_similarity']} cov={r['avg_coverage']}"
+              f" (retrieval_err={n_retrieval_errors}, "
+              f"gen_err={n_gen_errors}){warn}")
 
     # 保存
     output = EVAL_DIR / "weight_tuning.json"
@@ -667,27 +710,50 @@ def tune_weights(testset_path=None, k=20):
     print("权重调优结果汇总")
     print(f"{'='*60}")
     print(f"{'BM25':<8} {'Vector':<8} {'Hit':<8} {'MRR':<8} "
-          f"{'Sim':<8} {'Cov':<8}")
-    print("-" * 54)
+          f"{'Sim':<8} {'Cov':<8} {'rErr':<6} {'gErr':<6}")
+    print("-" * 66)
     for r in results:
-        print(f"{r['bm25_weight']:<8} {r['vector_weight']:<8} "
+        mark = " " if r["valid_for_selection"] else "!"
+        print(f"{mark}{r['bm25_weight']:<7} {r['vector_weight']:<8} "
               f"{r['avg_hit_rate']:<8} {r['avg_mrr']:<8} "
-              f"{r['avg_similarity']:<8} {r['avg_coverage']:<8}")
+              f"{r['avg_similarity']:<8} {r['avg_coverage']:<8} "
+              f"{r['n_retrieval_errors']:<6} {r['n_gen_errors']:<6}")
 
-    best_sim = max(results, key=lambda x: x["avg_similarity"])
-    best_mrr = max(results, key=lambda x: x["avg_mrr"])
-    print(f"\n最佳(相似度): BM25={best_sim['bm25_weight']} "
-          f"Vector={best_sim['vector_weight']}")
-    print(f"最佳(MRR):    BM25={best_mrr['bm25_weight']} "
-          f"Vector={best_mrr['vector_weight']}")
+    # hit_rate 无区分度检测：全相等说明召回池不随权重变，权重只影响排序。
+    # 这正是选优必须用 mrr 而不是 hit 的原因，打印出来免得读者误以为
+    # "hit 一样 ⇒ 权重随便选"——排序质量（mrr）仍然在变。
+    hits = [r["avg_hit_rate"] for r in results]
+    if hits and max(hits) == min(hits):
+        print("\n⚠️  11 组 hit_rate 完全相等：权重不影响召回池（两路各召回 k 条"
+              "再融合），只影响排序 ⇒ 以 MRR 为准，hit 不适合作选优指标。")
+
+    # 选优：只看检索侧无失败的组，指标用 avg_mrr（见函数 docstring）。
+    candidates = [r for r in results if r["valid_for_selection"]]
+    if not candidates:
+        raise RuntimeError(
+            "所有权重组都有检索失败，无法选优 —— 先修检索链路再 tune。"
+        )
+    best = max(candidates, key=lambda x: x["avg_mrr"])
+    print(f"\n最佳(MRR): BM25={best['bm25_weight']} "
+          f"Vector={best['vector_weight']} "
+          f"mrr={best['avg_mrr']}（选优准则: avg_mrr）")
+    if best["n_gen_errors"]:
+        print(f"  注：该组有 {best['n_gen_errors']} 题生成失败，"
+              "不影响选优（sim/cov 不参与）。")
 
     # 把最优权重落盘到 tuned_weights.json，后端自动覆盖默认值（重启生效）
     tuned_path = BACKEND_DIR / settings.tuned_weights_path
     tuned_path.parent.mkdir(parents=True, exist_ok=True)
     tuned_path.write_text(
         json.dumps({
-            "bm25_weight": best_sim["bm25_weight"],
-            "vector_weight": best_sim["vector_weight"],
+            "bm25_weight": best["bm25_weight"],
+            "vector_weight": best["vector_weight"],
+            # 元数据：vectorstore 只读前两个键，多余键不影响加载；
+            # 留下准则与错误统计，日后查"这组权重怎么来的"有据可循。
+            "criterion": "avg_mrr",
+            "criterion_value": best["avg_mrr"],
+            "tuned_at": datetime.now().isoformat(timespec="seconds"),
+            "n_gen_errors_in_best": best["n_gen_errors"],
         }, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
@@ -777,6 +843,9 @@ def main():
     # tune - 权重调优
     p_tune = sub.add_parser("tune", help="权重网格搜索")
     p_tune.add_argument("--testset", type=str, default=None)
+    p_tune.add_argument("--no-gen", action="store_true",
+        help="跳过生成，只测检索侧指标（省 题数×11 次 LLM 调用；"
+             "sim/cov 不参与选优，本参数不损失选优质量）")
 
     # compare - 最新归档 vs 基线
     p_cmp = sub.add_parser("compare", help="最新一次评估与基线对比(不重跑)")
@@ -811,7 +880,7 @@ def main():
                       verbose=args.verbose,
                       use_rewrite=not args.no_rewrite)
     elif args.command == "tune":
-        tune_weights(args.testset)
+        tune_weights(args.testset, gen=not args.no_gen)
     elif args.command == "summary":
         print_summary()
     elif args.command == "compare":

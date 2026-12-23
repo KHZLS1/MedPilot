@@ -1,59 +1,95 @@
-# Milvus 向量库 - 生产级部署
-# 启动: docker compose up -d
-# 停止: docker compose down
-# 清空数据: docker compose down -v
-
 services:
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-medical_root_pass}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-medical_rag}
+      TZ: Asia/Shanghai
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -uroot -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   etcd:
-    image: quay.io/coreos/etcd:v3.5.5
-    container_name: medical-rag-etcd
+    image: quay.io/coreos/etcd:v3.5.14
+    restart: unless-stopped
     environment:
       - ETCD_AUTO_COMPACTION_MODE=revision
       - ETCD_AUTO_COMPACTION_RETENTION=1000
       - ETCD_QUOTA_BACKEND_BYTES=4294967296
-      - ETCD_SNAPSHOT_COUNT=50000
     volumes:
-      - etcd_data:/etcd
-    command: etcd -advertise-client-urls=http://127.0.0.1:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+      - milvus_etcd:/etcd
+    command: >
+      etcd
+      -advertise-client-urls=http://etcd:2379
+      -listen-client-urls=http://0.0.0.0:2379
+      --data-dir=/etcd
 
   minio:
-    image: minio/minio:RELEASE.2023-03-20T20-16-18Z
-    container_name: medical-rag-minio
+    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
+    restart: unless-stopped
     environment:
       MINIO_ACCESS_KEY: minioadmin
       MINIO_SECRET_KEY: minioadmin
     volumes:
-      - minio_data:/minio/data
-    command: minio server /minio/data
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9000/health/live"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
+      - milvus_minio:/minio_data
+    command: minio server /minio_data --console-address ":9001"
 
   milvus:
     image: milvusdb/milvus:v2.5.4
-    container_name: medical-rag-milvus
+    restart: unless-stopped
     command: ["milvus", "run", "standalone"]
     environment:
       ETCD_ENDPOINTS: etcd:2379
       MINIO_ADDRESS: minio:9000
-    volumes:
-      - milvus_data:/var/lib/milvus
     ports:
       - "19530:19530"
       - "9091:9091"
+    volumes:
+      - milvus_data:/var/lib/milvus
     depends_on:
       - etcd
       - minio
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
-      interval: 30s
-      timeout: 20s
-      retries: 3
-      start_period: 90s
+
+  backend:
+    build:
+      context: ./backend
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      DATABASE_URL: mysql+pymysql://root:${MYSQL_ROOT_PASSWORD:-medical_root_pass}@mysql:3306/${MYSQL_DATABASE:-medical_rag}?charset=utf8mb4
+      MILVUS_HOST: milvus
+      MILVUS_PORT: 19530
+      FRONTEND_URL: http://localhost:8080
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./backend/uploads:/app/uploads
+      - ./backend/data:/app/data
+    depends_on:
+      mysql:
+        condition: service_healthy
+      milvus:
+        condition: service_started
+
+  frontend:
+    build:
+      context: ./frontend
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - backend
 
 volumes:
-  etcd_data:
-  minio_data:
+  mysql_data:
+  milvus_etcd:
+  milvus_minio:
   milvus_data:

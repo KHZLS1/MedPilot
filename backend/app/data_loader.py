@@ -23,9 +23,9 @@ from langchain_core.documents import Document
 from .config import settings
 
 # ============================================================
-# 上传目录管理（扩展名与大小上限来自 .env，见 config.py）
+# 上传目录管理（目录、扩展名与大小上限来自 .env，见 config.py）
 # ============================================================
-UPLOAD_DIR = Path(__file__).resolve().parent.parent / "uploads"
+UPLOAD_DIR = settings.upload_dir_resolved
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 # 支持的文件扩展名，如 UPLOAD_ALLOWED_EXTENSIONS=".pdf,.docx,.txt,.md,.csv"
@@ -172,9 +172,25 @@ def _load_docx(path: Path) -> list[Document]:
         doc.metadata.setdefault("filename", path.name)
     return docs
 
+_TEXT_ENCODINGS: tuple[str, ...] = ("utf-8-sig", "utf-8", "gb18030")
+
+
+def _detect_text_encoding(path: Path) -> str:
+    """探测常见中文文本编码（UTF-8-SIG / UTF-8 / GB18030），避免中文 CSV/TXT 解码失败。"""
+    sample = path.read_bytes()[:65536]
+    for enc in _TEXT_ENCODINGS:
+        try:
+            sample.decode(enc)
+            return enc
+        except UnicodeDecodeError:
+            continue
+    return "utf-8"
+
+
 def _load_text(path: Path) -> list[Document]:
     from langchain_community.document_loaders import TextLoader
-    loader = TextLoader(str(path), encoding="utf-8")
+
+    loader = TextLoader(str(path), encoding=_detect_text_encoding(path))
     docs = loader.load()
     for doc in docs:
         doc.metadata.setdefault("source", str(path))
@@ -182,9 +198,11 @@ def _load_text(path: Path) -> list[Document]:
         doc.metadata.setdefault("filename", path.name)
     return docs
 
+
 def _load_markdown(path: Path) -> list[Document]:
     from langchain_community.document_loaders import TextLoader
-    loader = TextLoader(str(path), encoding="utf-8")
+
+    loader = TextLoader(str(path), encoding=_detect_text_encoding(path))
     docs = loader.load()
     for doc in docs:
         doc.metadata.setdefault("source", str(path))
@@ -192,9 +210,11 @@ def _load_markdown(path: Path) -> list[Document]:
         doc.metadata.setdefault("filename", path.name)
     return docs
 
+
 def _load_csv(path: Path) -> list[Document]:
     from langchain_community.document_loaders import CSVLoader
-    loader = CSVLoader(str(path), encoding="utf-8")
+
+    loader = CSVLoader(str(path), encoding=_detect_text_encoding(path))
     docs = loader.load()
     for doc in docs:
         doc.metadata.setdefault("source", str(path))

@@ -7,7 +7,9 @@ on:
 
 # 只跑「离线可验证」的部分：不依赖 Milvus / MySQL / LLM Key / GPU。
 # 需要全栈的脚本（test_clarify_e2e / test_backend_api / test_sse_via_proxy /
-# test_lifespan）刻意不进 CI —— 它们的跑法见 README「测试与自测」。
+# test_lifespan / test_auth）刻意不进 CI —— 它们的跑法见 README「测试与自测」。
+# test_auth 例外地只用 httpx.ASGITransport（不跑 lifespan、不连 Milvus），
+# 但它会真的注册用户 / 建会话 / 点赞 ⇒ 需要真 MySQL，仍属「需全栈」。
 jobs:
   offline-tests:
     name: 离线自测
@@ -18,6 +20,9 @@ jobs:
       # 而 app.graph 会经 source_router 间接 import app.database。
       DATABASE_URL: mysql+pymysql://ci:ci@127.0.0.1:3306/medical_rag_ci
       LLM_API_KEY: ci-dummy-key
+      # main.py 在 import 期执行 assert_auth_configured()（fail-closed），
+      # test_sse_idle.py 会导入 app.main，CI 无 .env 必须提供占位密钥。
+      AUTH_JWT_SECRET: ci-dummy-jwt-secret-at-least-16-chars
     steps:
       - uses: actions/checkout@v4
 
@@ -72,6 +77,25 @@ jobs:
         working-directory: backend
         run: python scripts/test_long_term_memory.py
 
+      - name: 阶段七 · 急症安全网 / 分诊解析 / 预约乐观锁
+        working-directory: backend
+        run: python scripts/test_safety_triage.py
+
+      - name: 回归验证 · 热配置 / 急症误杀 / 医学工具封顶 / 状态重置 / 线程安全
+        working-directory: backend
+        run: python scripts/test_fixes_regression.py
+
+      - name: A2 · 对抗样本候选生成 agent（纯函数层：判重 / 组约定 / 自检器 / 循环）
+        working-directory: backend
+        run: python scripts/test_adversarial_gen.py
+
+      - name: A2 · 对抗样本集校验 + 自检器自洽（离线，不调 LLM、不写文件）
+        # 兼作「样本集本身合法」的闸门：validate_set 报错即退出码 1。
+        # 自检器把既有样本喂回 check_item 时可能报近似重复 —— 那是**如实报告**，
+        # 不改变退出码，不会把 CI 弄红（要清理的是样本集，不是自检器）。
+        working-directory: backend
+        run: python scripts/gen_adversarial_candidates.py --dry-run
+
   lint:
     name: 静态检查（缺陷类）
     runs-on: ubuntu-latest
@@ -93,3 +117,23 @@ jobs:
         # scripts/ 不纳入：那几个测试脚本靠 `from x import y` 来验证可导入性，
         # 未使用导入在那里是**故意的**。
         run: ruff check --select E9,F backend/app
+
+  frontend-build:
+    name: 前端类型检查与构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: 安装前端依赖
+        working-directory: frontend
+        run: npm ci
+
+      - name: TypeScript 检查与生产构建
+        working-directory: frontend
+        run: npm run build

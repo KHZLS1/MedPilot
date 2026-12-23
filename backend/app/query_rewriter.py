@@ -33,14 +33,14 @@ LLM 的自由文本**不能**直接当检索词用。曾经出过事故：LLM �
 """
 import hashlib
 import re
+import threading
 from dataclasses import dataclass
-from functools import lru_cache
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
 from .config import settings
-from .llm import get_llm
+from .llm import get_aux_llm
 from .rewrite_cache import RewriteCache
 
 
@@ -276,14 +276,18 @@ def _parse_rewrite_output(raw: str, original: str) -> RewriteResult:
 def _invoke_rewrite(prompt_text: str, payload: dict, original: str) -> RewriteResult:
     """跑一次改写 LLM 调用并收敛成契约。
 
-    异常在这里被吃掉、转成 degraded 的 RewriteResult —— 因为它被 lru_cache 包着，
-    "失败"也要进缓存，否则同一个问题每次重试都要白等一次 1~2s 的失败调用。
+    异常在这里被吃掉、转成 degraded 的 RewriteResult（transient=True），
+    由 _rewrite_cached 决定不写盘 —— 否则一次抖动会永久固化成"这道题不改写"。
+
+    走 `get_aux_llm`（阶段六 P1）：改写是判断/抽取类任务，失败即退回原句检索，
+    因此给的是 15s 短超时而不是生成的 180s。provider 尾延迟实测能到 254s，
+    共用生成预算的话单节点最坏墙钟会被放大到 1080s。
 
     温度取 `settings.rewrite_temperature`（默认 0.0）：改写是关键词抽取，
     不需要创造性，而 0.3 会让同一问题每次产出不同的关键词、评估指标随之漂移。
     """
     try:
-        llm = get_llm(temperature=settings.rewrite_temperature)
+        llm = get_aux_llm(temperature=settings.rewrite_temperature)
         chain = ChatPromptTemplate.from_template(prompt_text) | llm | StrOutputParser()
         raw = chain.invoke(payload)
     except Exception as e:
@@ -299,46 +303,60 @@ def _invoke_rewrite(prompt_text: str, payload: dict, original: str) -> RewriteRe
 # ============================================================================
 _cache: RewriteCache | None = None
 _cache_ready = False
+_cache_lock = threading.Lock()
 # 冻结模式 miss 告警只打一次（见 _rewrite_cached）
 _frozen_miss_warned = False
 
 
-def _prompt_fingerprint() -> str:
-    """改写 Prompt + 模型 + 温度 的指纹。任一变化 → 缓存整体作废。
+def _effective_rewrite_model() -> str:
+    """改写实际使用的模型：热配置（ai_settings）> .env / config。"""
+    try:
+        from .ai_config import get_value
 
-    在**调用时**才读模块级 Prompt 常量（此处定义位置早于它们），
-    Python 的全局解析是运行时的，所以顺序没问题。
+        aux = get_value("llm.aux_model", settings.llm_aux_model)
+        if aux:
+            return aux
+        return get_value("llm.model", settings.llm_model) or settings.llm_model
+    except Exception:
+        return settings.llm_aux_model or settings.llm_model
+
+
+def _prompt_fingerprint() -> str:
+    """改写 Prompt + **改写实际用的模型** + 温度 的指纹。任一变化 → 缓存整体作废。
+
+    ⚠️ 这里必须写"改写实际用的模型"（含 ai_config 热配置覆盖），不能只写
+    `settings.llm_model`：阶段六 P2 与阶段七热配置都允许切换模型，若指纹不感知变化，
+    两个模型的改写结果会混在同一张表里 —— A/B 结论失真，且没有任何报错。
     """
     material = "\x00".join([
         REWRITE_PROMPT,
         CONTEXT_REWRITE_PROMPT,
-        settings.llm_model,
+        _effective_rewrite_model(),
         str(settings.rewrite_temperature),
     ])
     return hashlib.sha1(material.encode("utf-8")).hexdigest()[:16]
 
 
 def _get_cache() -> RewriteCache | None:
-    """惰性单例。未启用时返回 None，调用方按"无缓存"处理。
-
-    冻结模式（`settings.rewrite_cache_frozen`）下改用**独立**的冻结集文件、
-    只读加载、且不校验指纹 —— 目的是让 A/B 两边吃同一份改写结果，
-    详见 app/rewrite_cache.py 的「冻结模式」一节。
-    """
+    """惰性单例（感知热配置模型变化，指纹变动时自动重建缓存）。"""
     global _cache, _cache_ready
-    if _cache_ready:
-        return _cache
-    _cache_ready = True
-    if settings.rewrite_cache_enabled:
-        frozen = settings.rewrite_cache_frozen
+    if not settings.rewrite_cache_enabled:
+        return None
+    frozen = settings.rewrite_cache_frozen
+    fp = _prompt_fingerprint()
+    with _cache_lock:
+        if _cache_ready and _cache is not None:
+            if _cache.frozen == frozen and (frozen or _cache.fingerprint == fp):
+                return _cache
+        _cache_ready = True
         _cache = RewriteCache(
             settings.rewrite_frozen_path_resolved if frozen
             else settings.rewrite_cache_path_resolved,
-            fingerprint=_prompt_fingerprint(),
+            fingerprint=fp,
             max_entries=settings.rewrite_cache_max_entries,
             frozen=frozen,
         )
-    return _cache
+        return _cache
 
 
 def rewrite_cache_stats() -> dict:
@@ -353,8 +371,10 @@ def _rewrite_cached(kind: str, history_key: str, question: str,
                     prompt_text: str, payload: dict) -> RewriteResult:
     """两处改写的公共外壳：查磁盘缓存 → 未命中才调 LLM → 落盘。
 
-    磁盘缓存的意义和 lru_cache 不同：后者只活在单个进程内，评估脚本每次重跑都是
+    磁盘缓存的意义：进程内的任何缓存都只活在单次运行里，评估脚本每次重跑都是
     全新的进程、全新的一次 LLM 调用，于是 enhanced_query 每次都不同、指标不可比。
+    （阶段六 P1 之前这里还有一层 lru_cache，已移除 —— 它会连同 transient 失败
+    一起缓存，见 `_single_rewrite` 的说明。）
     """
     cache = _get_cache()
     if cache is not None:
@@ -422,11 +442,15 @@ REWRITE_PROMPT = """你是一个医学搜索查询改写助手。请先判断这
 用户问题：{question}
 """
 
-@lru_cache(maxsize=256)
 def _single_rewrite(question: str) -> RewriteResult:
-    """单轮改写（带缓存）→ 契约对象。无历史时使用。
+    """单轮改写 → 契约对象。无历史时使用。
 
-    两级缓存：进程内 lru_cache（省重复调用）+ 磁盘缓存（跨进程可复现）。
+    ⚠️ **刻意不挂 lru_cache**（阶段六 P1 移除）。原来这里是 `@lru_cache(maxsize=256)`
+    包着 `_rewrite_cached`，而后者在 transient（异常/超时）时返回的是退化结果 ——
+    于是**一次 provider 抖动会被缓存到进程结束**，同一个问题此后永远退化成原句检索，
+    不报错、只有重启才恢复。`_rewrite_cached` 自己已经正确处理了 transient
+    （不写磁盘缓存），lru_cache 省下的只是一次本地 JSON 读（微秒级），
+    不值得用"永久固化"去换。跨进程可复现仍由磁盘缓存保证。
     """
     return _rewrite_cached(
         "single", "", question, REWRITE_PROMPT, {"question": question}
@@ -464,7 +488,10 @@ def multi_query(question: str, n: int = 3) -> list[str]:
           变体3："高血压患者 人参 党参 用药注意"
         """
     try:
-        llm = get_llm()
+        # 与同模块其它改写一致走 get_aux_llm（判断/抽取类、失败即退回原句），
+        # 不用生成链的 180s 超时。⚠️ 本函数目前无调用点；一旦接线，
+        # 记得把 MULTI_QUERY_PROMPT 也纳入 _prompt_fingerprint，否则换 aux 模型不作废缓存。
+        llm = get_aux_llm()
         prompt = ChatPromptTemplate.from_template(MULTI_QUERY_PROMPT)
         chain = prompt | llm | StrOutputParser()
         result = chain.invoke({"question": question, "n": n})
@@ -575,6 +602,10 @@ def format_history(history: list[dict], max_turns: int = 6) -> str:
     就断。因此摘要只在**真的发生截断**时才出现。
     """
     history = history or []
+    if history and history[0].get("budgeted"):
+        from .history_context import render_message
+
+        return "\n".join(map(render_message, history))
     if len(history) <= max_turns:
         return _format_recent(history)
 
@@ -588,10 +619,12 @@ def format_history(history: list[dict], max_turns: int = 6) -> str:
         return recent_text
     return f"（更早的对话要点）{summary}\n{recent_text}"
 
-@lru_cache(maxsize=256)
 def _context_rewrite(history_key: str, question: str) -> RewriteResult:
-    """带缓存的上下文改写：lru_cache 要求键可哈希，
-    故把 history 先格式化成字符串再作为缓存键（与 Prompt 入参一致）。"""
+    """带上下文的改写。history_key 是格式化后的历史字符串（与 Prompt 入参一致）。
+
+    ⚠️ **刻意不挂 lru_cache**，理由与 `_single_rewrite` 完全相同（见其 docstring）：
+    它会连同 transient 的退化结果一起缓存，把一次抖动固化成"这题永久不改写"。
+    """
     return _rewrite_cached(
         "context",
         history_key,
@@ -647,9 +680,12 @@ TITLE_PROMPT = """请为以下医学问答生成一个简短的对话标题（�
 
 
 def generate_title(question: str) -> str:
-    """用 LLM 生成简短对话标题，失败时回退到截取前20字"""
+    """用 LLM 生成简短对话标题，失败时回退到截取前20字
+
+    走 `get_aux_llm`：这是纯摘要任务、失败有兜底，不该占用生成链的长超时。
+    """
     try:
-        llm = get_llm()
+        llm = get_aux_llm()
         prompt = ChatPromptTemplate.from_template(TITLE_PROMPT)
         chain = prompt | llm | StrOutputParser()
         title = chain.invoke({"question": question}).strip()

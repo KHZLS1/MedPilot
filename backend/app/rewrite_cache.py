@@ -45,13 +45,15 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 DEFAULT_MAX_ENTRIES = 5000
 
 
 class RewriteCache:
-    """改写结果的磁盘缓存。
+    """改写结果的磁盘缓存（线程安全）。
 
     只认 (kind, history_key, question) 三元组做键 —— kind 区分单轮/多轮两套 Prompt，
     history_key 是多轮时的历史文本。取值为 dict（而非 RewriteResult），
@@ -64,12 +66,9 @@ class RewriteCache:
         self.fingerprint = fingerprint
         self.max_entries = max_entries
         # 冻结模式：把一份已入库的改写结果当**只读输入**——加载时跳过指纹校验、
-        # 命中即逐字复用。两个理由：
-        #   1. 指纹一变（改 Prompt）整表作废，A/B 两边就吃不到同一份改写结果了；
-        #      冻结模式让"当次冻结的输入"跨 Prompt 改动仍然可用。
-        #   2. 只读是必须的：若允许回写，一次 miss 就把新指纹的条目混进来，
-        #      "冻结集"就退化成"又一份普通缓存"，失去了可比性保证。
+        # 命中即逐字复用。
         self.frozen = frozen
+        self._lock = threading.RLock()
         self._entries: dict[str, dict] = {}
         self.hits = 0
         self.misses = 0
@@ -82,34 +81,40 @@ class RewriteCache:
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
     def get(self, kind: str, history_key: str, question: str) -> dict | None:
-        item = self._entries.get(self.make_key(kind, history_key, question))
-        if not item:
-            self.misses += 1
-            return None
-        self.hits += 1
-        return item
+        key = self.make_key(kind, history_key, question)
+        with self._lock:
+            item = self._entries.get(key)
+            if not item:
+                self.misses += 1
+                return None
+            self.hits += 1
+            return dict(item)
 
     def put(self, kind: str, history_key: str, question: str, query: str,
             degraded: bool = False, reason: str = "", act: str = "new_question",
             focus: str = "") -> None:
-        self._entries[self.make_key(kind, history_key, question)] = {
-            "q": question,          # 存原问题，文件可读、便于人工核对
-            "query": query,
-            "degraded": degraded,
-            "reason": reason,
-            "act": act,             # 对话行为（阶段一），随改写结果一起固化
-            "focus": focus,         # 焦点实体（阶段三），同上
-        }
-        while len(self._entries) > self.max_entries:
-            self._entries.pop(next(iter(self._entries)))   # 淘汰最旧的
-        if self.frozen:
-            return          # 只读：内存里留着（本次进程内可命中），但不落盘
-        self._save()
+        key = self.make_key(kind, history_key, question)
+        with self._lock:
+            self._entries[key] = {
+                "q": question,          # 存原问题，文件可读、便于人工核对
+                "query": query,
+                "degraded": degraded,
+                "reason": reason,
+                "act": act,             # 对话行为（阶段一），随改写结果一起固化
+                "focus": focus,         # 焦点实体（阶段三），同上
+            }
+            while len(self._entries) > self.max_entries:
+                self._entries.pop(next(iter(self._entries)))   # 淘汰最旧的
+            if self.frozen:
+                return          # 只读：内存里留着（本次进程内可命中），但不落盘
+            snapshot = dict(self._entries)
+        self._save(snapshot)
 
     @property
     def stats(self) -> dict:
-        return {"size": len(self._entries), "hits": self.hits, "misses": self.misses,
-                "frozen": self.frozen, "path": str(self.path)}
+        with self._lock:
+            return {"size": len(self._entries), "hits": self.hits, "misses": self.misses,
+                    "frozen": self.frozen, "path": str(self.path)}
 
     # ---------- 落盘 ----------
     def _load(self) -> None:
@@ -133,30 +138,41 @@ class RewriteCache:
             return
         entries = data.get("entries")
         if isinstance(entries, dict):
-            self._entries = entries
+            with self._lock:
+                self._entries = entries
 
-    def _save(self) -> None:
-        payload = {
-            "meta": {
-                "fingerprint": self.fingerprint,
-                "count": len(self._entries),
-                "note": "按 (kind,history,question) 缓存改写结果；改 Prompt/模型/温度会自动作废",
-            },
-            "entries": self._entries,
-        }
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            # 先写同目录临时文件再原子替换：避免并发读到半个 JSON
-            fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), suffix=".tmp")
+    def _save(self, entries_snapshot: dict[str, dict] | None = None) -> None:
+        with self._lock:
+            entries = dict(self._entries) if entries_snapshot is None else entries_snapshot
+            payload = {
+                "meta": {
+                    "fingerprint": self.fingerprint,
+                    "count": len(entries),
+                    "note": "按 (kind,history,question) 缓存改写结果；改 Prompt/模型/温度会自动作废",
+                },
+                "entries": entries,
+            }
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=1)
-                os.replace(tmp, self.path)
-            except Exception:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                # 先写同目录临时文件再原子替换：避免并发读到半个 JSON
+                fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), suffix=".tmp")
                 try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
-                raise
-        except Exception as e:
-            print(f"[改写缓存] 写入失败（不影响本次改写）: {e}")
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False, indent=1)
+                    # Windows 上并发读取句柄偶发 PermissionError，短重试 3 次
+                    for attempt in range(3):
+                        try:
+                            os.replace(tmp, self.path)
+                            break
+                        except PermissionError:
+                            if attempt == 2:
+                                raise
+                            time.sleep(0.02 * (attempt + 1))
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+            except Exception as e:
+                print(f"[改写缓存] 写入失败（不影响本次改写）: {e}")

@@ -37,23 +37,40 @@ CORPUS_TTL = 3600.0
 EVAL_TTL = 600.0
 
 _CACHE: dict[str, tuple[float, object]] = {}
-_LOCK = threading.Lock()
+_CACHE_LOCK = threading.Lock()
+_KEY_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _lock_for(key: str) -> threading.Lock:
+    with _CACHE_LOCK:
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[key] = lock
+        return lock
 
 
 def _cached(key: str, ttl: float, producer):
-    """极简 TTL 缓存。
+    """按 key 分锁的 TTL 缓存。
 
-    锁覆盖整个 producer 调用（含耗时几十秒的语料扫描）：并发请求宁可排队，
-    也不要同时起多个扫描把内存和磁盘 IO 打满。扫描本身跑在线程池里，
-    不会卡住事件循环。
+    同一 key 的并发计算互斥（避免同时多次全盘扫 232 个 JSON 把 IO 打满），
+    但不同 key（例如耗时几十秒的 corpus 与毫秒级的 evaluation）互不阻塞。
     """
     now = time.monotonic()
-    with _LOCK:
+    with _CACHE_LOCK:
         hit = _CACHE.get(key)
         if hit and now - hit[0] < ttl:
             return hit[1]
+
+    with _lock_for(key):
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            hit = _CACHE.get(key)
+            if hit and now - hit[0] < ttl:
+                return hit[1]
         value = producer()
-        _CACHE[key] = (now, value)
+        with _CACHE_LOCK:
+            _CACHE[key] = (time.monotonic(), value)
         return value
 
 

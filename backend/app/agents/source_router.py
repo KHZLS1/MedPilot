@@ -7,8 +7,9 @@
   - use_filter 由置信度阈值控制：低置信度不加过滤，避免误判把正确文档滤掉。
 """
 import json
+import re
 from pydantic import BaseModel, Field
-from ..llm import get_llm
+from ..llm import get_aux_llm
 from ..models import UploadedDocument
 from ..database import SessionLocal
 
@@ -17,8 +18,10 @@ class RoutingResult(BaseModel):
     confidence: float = Field(..., ge=0, le=1, description="路由置信度 0~1")
     filename: str | None = Field(default=None, description="命中的上传文件名（仅 source=uploaded 时）")
     reason: str = Field(default="", description="判定依据，一句话")
+    transient: bool = Field(default=False, description="是否因临时性 LLM/IO 故障降级（供图节点层触发重试）")
 
 _CONF_THRESHOLD = 0.6 # 低于该置信度不加过滤，回退 auto
+_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.MULTILINE)
 
 def _list_uploaded_filenames () -> list [str]:
     """从数据库读取当前已入库的上传文档文件名，作为 LLM 的候选来源提示"""
@@ -45,28 +48,41 @@ _ROUTING_PROMPT = """你是一个知识来源路由助手。系统有两类可�
 """
 
 def route_knowledge_source (question: str) -> RoutingResult:
-    """判定来源。返回 RoutingResult；任何异常都回退到 auto。"""
-    # 没有任何上传文档时，直接短路为 general，省一次 LLM 调用
-    filenames = _list_uploaded_filenames()
+    """判定来源。返回 RoutingResult；任何异常都回退到 auto（并标记 transient 供图节点重试）。"""
+    # 没有任何上传文档时，直接短路为 auto，省一次 LLM 调用
+    try:
+        filenames = _list_uploaded_filenames()
+    except Exception as e:
+        print(f"[来源路由] 读取上传文档列表失败，回退 auto: {type(e).__name__}: {e}")
+        return RoutingResult(
+            source="auto", confidence=0.5, filename=None,
+            reason=f"读取上传列表失败: {type(e).__name__}", transient=True,
+        )
     if not filenames:
         # 注：仍有可能是"上传文档已入库但记录被删"的情况，交给过滤时兜底
         return RoutingResult(source="auto", confidence=0.5, filename=None)
     try:
-        llm = get_llm()
+        llm = get_aux_llm(temperature=0)
         prompt_text = _ROUTING_PROMPT.format(filenames="、".join(filenames), question=question)
         # DeepSeek 不支持 with_structured_output 的 response_format，改为手动解析 JSON
-        content = llm.invoke(prompt_text).content
-        raw = content.strip()
-        if raw.startswith("```"):
-            raw = raw.strip("` ")
-        if raw.startswith("json"):
-            raw = raw[4:].lstrip()
-        result = RoutingResult.model_validate(json.loads(raw))
+        content = str(llm.invoke(prompt_text).content)
+    except Exception as e:
+        print(f"[来源路由] LLM 调用失败，回退 auto: {type(e).__name__}: {e}")
+        return RoutingResult(
+            source="auto", confidence=0.5, filename=None,
+            reason=f"路由异常: {type(e).__name__}", transient=True,
+        )
+    try:
+        raw = _FENCE_RE.sub("", content).strip()
+        start, end = raw.find("{"), raw.rfind("}")
+        if start < 0 or end <= start:
+            return RoutingResult(source="auto", confidence=0.5, filename=None)
+        result = RoutingResult.model_validate(json.loads(raw[start:end + 1]))
         if result.source not in ("uploaded", "general", "auto"):
             return RoutingResult(source="auto", confidence=0.5, filename=None)
         return result
     except Exception as e:
-        print(f"[来源路由] 失败，回退 auto: {type(e).__name__}: {e}")
+        print(f"[来源路由] 解析失败，回退 auto: {type(e).__name__}: {e}")
         return RoutingResult(source="auto", confidence=0.5, filename=None)
 
 def filter_by_source(

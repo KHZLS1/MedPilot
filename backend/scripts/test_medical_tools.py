@@ -125,7 +125,8 @@ check("没有任何花括号 → 空", parse_tool_plan("我只是说句话") == 
 
 # ---------------------------------------------------------------- 整链 fail-open
 print("\n== 8. compute_for_question：失败即「没算」，绝不拦问答 ==")
-_real_get_llm = mt.get_llm
+_real_get_aux_llm = mt.get_aux_llm
+_calls = {"n": 0}
 
 
 class _FakeLLM:
@@ -133,27 +134,64 @@ class _FakeLLM:
         self._content, self._boom = content, boom
 
     def invoke(self, _prompt):
+        _calls["n"] += 1
         if self._boom:
             raise RuntimeError("provider 挂了")
         return type("R", (), {"content": self._content})()
 
 
-mt.get_llm = lambda *a, **k: _FakeLLM(
-    '{"tool": "bmi", "args": {"weight_kg": 70, "height_cm": 175}}')
+def _fake_aux(content=None, boom=False):
+    """返回一个"每次调用都新建假 LLM"的替身工厂，顺带计数。"""
+    def _factory(*_a, **_k):
+        return _FakeLLM(content, boom)
+    return _factory
+
+
+mt.get_aux_llm = _fake_aux('{"tool": "bmi", "args": {"weight_kg": 70, "height_cm": 175}}')
 out = compute_for_question("我 70 公斤 175 厘米，BMI 多少")
 check("命中工具 → 返回结果", out is not None and out["tool"] == "bmi", str(out))
 check("结果带 summary", out and "BMI" in out["summary"])
 
-mt.get_llm = lambda *a, **k: _FakeLLM('{"tool": null}')
-check("LLM 说不需要 → None", compute_for_question("孩子发烧了怎么办") is None)
+# ⚠️ 这两条刻意用**带数字**的问题：P3 的规则门会让无数字问题根本不进 LLM，
+# 拿无数字问题测"LLM 返回 null / 抛异常"会退化成"没调 LLM 也算过"，测试就假绿了。
+mt.get_aux_llm = _fake_aux('{"tool": null}')
+check("LLM 说不需要 → None", compute_for_question("孩子发烧 38.5 度怎么办") is None)
 
-mt.get_llm = lambda *a, **k: _FakeLLM(boom=True)
-check("LLM 抛异常 → None（不影响本轮问答）", compute_for_question("肌酐多少") is None)
+mt.get_aux_llm = _fake_aux(boom=True)
+check("LLM 抛异常 → None（不影响本轮问答）", compute_for_question("肌酐 200 帮我算一下") is None)
 
-mt.get_llm = lambda *a, **k: _FakeLLM('{"tool": "egfr", "args": {"age": 70}}')
+mt.get_aux_llm = _fake_aux('{"tool": "egfr", "args": {"age": 70}}')
 check("参数不全 → None（不拿残缺参数硬算）", compute_for_question("我 70 岁") is None)
 
-mt.get_llm = _real_get_llm
+mt.get_aux_llm = _real_get_aux_llm
+
+# ---------------------------------------------------------------- P3 规则门
+print("\n== 8b. P3 规则门：无数字 ⇒ 零 LLM 调用；有数字 ⇒ 照常算 ==")
+check("has_numeric_candidate 认数字", mt.has_numeric_candidate("肌酐 200"))
+check("has_numeric_candidate 无数字为 False", not mt.has_numeric_candidate("肌酐偏高怎么办"))
+check("空串 / None 安全", not mt.has_numeric_candidate("") and not mt.has_numeric_candidate(None))
+
+_calls["n"] = 0
+mt.get_aux_llm = _fake_aux('{"tool": "bmi", "args": {"weight_kg": 70, "height_cm": 175}}')
+check("无数字问题 → 返回 None", compute_for_question("最近总是头晕乏力，怎么回事") is None)
+check("无数字问题 → **没有发生 LLM 调用**（P3 的核心收益）",
+      _calls["n"] == 0, f"实际 {_calls['n']} 次")
+
+_calls["n"] = 0
+mt.get_aux_llm = _fake_aux(
+    '{"tool": "egfr", "args": {"creatinine": 200, "creatinine_unit": "umol/L", '
+    '"age": 70, "sex": "male"}}')
+out = compute_for_question("肌酐 200μmol/L，男，70 岁，eGFR 多少")
+check("有数字问题 → 仍会调 LLM", _calls["n"] == 1, f"实际 {_calls['n']} 次")
+check("有数字问题 → 仍能算出 eGFR", out is not None and out["tool"] == "egfr", str(out))
+check("eGFR 结果带数值与分期",
+      out is not None and "eGFR" in out["summary"] and "stage" in out["data"],
+      str(out and out.get("summary")))
+
+# 规则门不得变成"该算的没算"：四个工具的入参都是数值型，只要问题里有数字就必须放行
+for q in ("孩子 20 公斤，布洛芬吃多少", "体重 70 身高 175 算 BMI", "肌酐 1.2 男 70 岁"):
+    check(f"有数字必放行：{q[:12]}…", mt.has_numeric_candidate(q))
+mt.get_aux_llm = _real_get_aux_llm
 
 # ---------------------------------------------------------------- 契约
 print("\n== 9. 工具登记表与免责声明 ==")

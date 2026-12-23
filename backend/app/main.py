@@ -7,24 +7,49 @@
 """
 import asyncio
 import json
+import socket
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 
 from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import inspect as sa_inspect
 from sse_starlette.sse import EventSourceResponse
+from urllib.parse import urlsplit, urlunsplit
 
 from app.database import Base, engine, get_db, SessionLocal
 from sqlalchemy.orm import Session
+from .ai_config import get_value, use_user_llm_context
 from .config import settings
+from .observability import record_run
 from .rag_chain import stream_answer
+from .rate_limit import enforce_llm_rate_limit
+from .history_context import prepare_history
 from .query_rewriter import generate_title
+from .safety import build_emergency_answer, scan_emergency
 from .vectorstore import add_documents
 from .api.documents import router as documents_router
 from .api.conversations import router as conversations_router
 from .api.feedback import router as feedback_router
 from .api.stats import router as stats_router
+from .api.auth import router as auth_router
+from .api.triage import router as triage_router
+from .api.ai_admin import router as ai_admin_router
+from .api.llm_config import router as llm_config_router
+from .api.patient_profile import router as patient_profile_router
+from .api.multimodal import router as multimodal_router, select_relevant_attachment_chunks
+from .api.lab_trends import router as lab_trends_router
+from .api.tools import router as tools_router
+from .auth import assert_auth_configured, get_current_user, require_admin
+from .models import User
+
+
+# 鉴权配置缺失（AUTH_JWT_SECRET 为空/过短）时**直接让服务起不来**。
+# 放在 import 期而不是 lifespan：配置错误要在进程启动的最早一刻暴露，
+# 而不是等第一个请求进来才发现 —— 那时服务已经在对外提供无鉴权接口了。
+assert_auth_configured()
 
 
 # ---- 流空闲超时的兜底文案（见 config.sse_idle_timeout_sec）----
@@ -69,11 +94,38 @@ async def _watchdog_iter(stream, idle: float):
         yield payload, False
 
 
+def _mask_db_url(url: str) -> str:
+    """脱敏数据库连接串中的密码，避免明文写入启动日志。"""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        if parts.password:
+            user = parts.username or ""
+            host = parts.hostname or ""
+            port = f":{parts.port}" if parts.port else ""
+            netloc = f"{user}:***@{host}{port}"
+            return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    except Exception:
+        pass
+    return url
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    #应用启动时自动建表
-    Base.metadata.create_all(bind=engine)
-    print(f"[启动] 数据库表已就绪: {settings.database_url}")
+    # Alembic 为唯一 schema 真源：若已接入迁移（存在 alembic_version 表）不再调 create_all，
+    # 避免绕过迁移历史；仅对完全空白的本地演示库做兜底建表并提示使用 alembic。
+    try:
+        tables = set(await asyncio.to_thread(lambda: sa_inspect(engine).get_table_names()))
+        if not tables:
+            await asyncio.to_thread(lambda: Base.metadata.create_all(bind=engine))
+            print("[启动][提示] 检测到空库，已自动建表；生产环境建议改用 `python -m alembic upgrade head`")
+        elif "alembic_version" not in tables:
+            await asyncio.to_thread(lambda: Base.metadata.create_all(bind=engine))
+            print("[启动][提示] 未检测到 alembic_version，建议执行 `python -m alembic stamp head` 纳入迁移管理")
+    except Exception as e:
+        print(f"[启动][警告] 数据库就绪检查失败: {type(e).__name__}: {e}")
+    print(f"[启动] 数据库已就绪: {_mask_db_url(settings.database_url)}")
 
     """应用启动/关闭钩子"""
     print(f"[启动] 数据目录: {settings.data_dir_resolved}")
@@ -89,6 +141,22 @@ async def lifespan(app: FastAPI):
         print(f"[启动] Milvus 就绪: {settings.milvus_collection}, 共 {rows:,} 条")
     except Exception as e:
         print(f"[启动][警告] Milvus 不可用，问答会失败: {type(e).__name__}: {e}")
+
+    # 启动时滚动补齐未来 7 天分诊排班（幂等，避免演示号源 7 天后全部过期）
+    def _warm_schedules():
+        from .triage import ensure_upcoming_schedules
+
+        db = SessionLocal()
+        try:
+            added = ensure_upcoming_schedules(db, days=7)
+            if added:
+                print(f"[启动] 已自动滚动补齐未来 7 天分诊排班：{added} 个号源时段")
+        except Exception as e:
+            print(f"[启动][警告] 自动补齐排班失败（已忽略）: {type(e).__name__}: {e}")
+        finally:
+            db.close()
+
+    await asyncio.to_thread(_warm_schedules)
 
     # 展示大屏的语料统计要扫 232 个 JSON（约 500MB，几十秒）。放后台线程预热，
     # 不阻塞启动；等有人打开大屏时缓存早就好了。
@@ -115,25 +183,97 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(documents_router)
-app.include_router(conversations_router)
-app.include_router(feedback_router)
-app.include_router(stats_router)
+# ===== 路由挂载：fail-closed（阶段五 / T57）=====
+# 为什么用 `include_router(dependencies=[...])` 而不是逐个接口加装饰器：后者是
+# fail-open —— 以后新增一个接口忘了加，它就裸奔，而且**没有任何东西会报错**。
+# 在路由器层拦截，新接口默认受保护。`scripts/test_auth.py` 的第 1 条断言会遍历
+# app.routes 把这件事机器化（防未来：半年后新加的接口不会忘记鉴权）。
+#
+# 两类守卫（见 app/auth.py）：
+#   · get_current_user —— 面向终端用户（会话、反馈）。返回 User，接口据此做归属过滤。
+#   · require_admin    —— 面向管理/机器（语料上传、入库、反馈看板、展示大屏）。
+#                         接受 admin JWT 或静态 admin token（无人值守设备/运维脚本用）。
+app.include_router(auth_router)                     # 白名单：注册/登录本身不能要求先登录
+app.include_router(conversations_router, dependencies=[Depends(get_current_user)])
+app.include_router(feedback_router, dependencies=[Depends(get_current_user)])
+# 就诊闭环（阶段七）：分诊/预约是患者私有数据，按用户鉴权
+app.include_router(triage_router, dependencies=[Depends(get_current_user)])
+# 大模型多厂商配置：已登录用户可选择内置厂商或自定义配置并持久化
+app.include_router(llm_config_router, dependencies=[Depends(get_current_user)])
+# 患者结构化健康档案（年龄/性别/身高体重/临床病史）：按登录用户严格隔离
+app.include_router(patient_profile_router, dependencies=[Depends(get_current_user)])
+# 对话多模态（医疗报告解析、检查图片视觉识别、语音转文字）：已登录用户可用
+app.include_router(multimodal_router, dependencies=[Depends(get_current_user)])
+# 体检/化验指标趋势追踪：按登录用户严格隔离
+app.include_router(lab_trends_router, dependencies=[Depends(get_current_user)])
+# 确定性临床计算器（BMI / eGFR / 儿童退烧药剂量 / 血压分级 / 糖化换算）：已登录用户可用
+app.include_router(tools_router, dependencies=[Depends(get_current_user)])
+# AI 管理（Prompt 热配置）与运行观测：只认管理员
+app.include_router(ai_admin_router, dependencies=[Depends(require_admin)])
+app.include_router(documents_router, dependencies=[Depends(require_admin)])
+app.include_router(stats_router, dependencies=[Depends(require_admin)])
 
 # ===== 请求/响应 模型 =====
+class ChatAttachment(BaseModel):
+    filename: str = Field(min_length=1, max_length=200)
+    kind: str = Field(default="document", max_length=20)
+    extracted_text: str = Field(min_length=1, max_length=40000)
+
+
 class ChatRequest(BaseModel):
-    question: str
+    question: str = Field(default="", max_length=4000)
     conversation_id: int | None = None
+    attachments: list[ChatAttachment] = Field(default_factory=list, max_length=5)
 
 class IngestRequest(BaseModel):
-    limit_per_file: int | None = 500   # 默认每个科室入库 500 条 (Demo 模式)
+    limit_per_file: int | None = Field(default=500, ge=1)   # 默认每个科室入库 500 条 (Demo 模式)
+
+
+def _probe_milvus_health() -> tuple[bool, int | None, str | None]:
+    """真实探测 Milvus 连通性与集合状态（先做 1.5s TCP 速探，避免 Milvus 离线时卡住请求）。"""
+    uri = (settings.milvus_uri or "").strip()
+    collection = settings.milvus_collection
+    try:
+        parsed = urlsplit(uri if "://" in uri else f"http://{uri}")
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or 19530
+        with socket.create_connection((host, port), timeout=1.5):
+            pass
+    except OSError:
+        return False, None, f"Milvus 向量库未启动或无法连接（{uri}）"
+
+    try:
+        from .vectorstore import get_milvus_client, reset_milvus_client
+
+        try:
+            client = get_milvus_client()
+            if not client.has_collection(collection):
+                return False, 0, f"Milvus 已连接，但集合 {collection} 不存在，请先执行入库"
+            stats = client.get_collection_stats(collection) or {}
+            rows = int(stats.get("row_count", 0) or 0)
+            return True, rows, None
+        except Exception:
+            reset_milvus_client()
+            client = get_milvus_client()
+            if not client.has_collection(collection):
+                return False, 0, f"Milvus 已连接，但集合 {collection} 不存在，请先执行入库"
+            stats = client.get_collection_stats(collection) or {}
+            rows = int(stats.get("row_count", 0) or 0)
+            return True, rows, None
+    except Exception as e:
+        return False, None, f"Milvus 连接异常（{type(e).__name__}）"
 
 
 # ===== 健康检查 =====
 @app.get("/api/health")
 async def health():
+    milvus_ok, milvus_rows, milvus_error = await asyncio.to_thread(_probe_milvus_health)
     return {
-        "status": "ok",
+        "status": "ok" if milvus_ok else "degraded",
+        "backend_ok": True,
+        "milvus_ok": milvus_ok,
+        "milvus_rows": milvus_rows,
+        "milvus_error": milvus_error,
         "milvus_uri": settings.milvus_uri,
         "collection": settings.milvus_collection,
         "data_dir": str(settings.data_dir_resolved),
@@ -142,8 +282,11 @@ async def health():
 
 # ===== 数据入库 =====
 @app.post("/api/ingest")
-async def ingest(req: IngestRequest):
-    """同步入库（小批量可用，大批量请用 scripts/ingest.py 后台跑）"""
+async def ingest(req: IngestRequest, _admin: User | None = Depends(require_admin)):
+    """同步入库（小批量可用，大批量请用 scripts/ingest.py 后台跑）
+
+    管理员接口：全量重入库会影响所有人的检索结果，因此只认 admin JWT / 静态 admin token。
+    """
     from .data_loader import load_medical_documents
 
     try:
@@ -176,8 +319,8 @@ class IngestStreamRequest(BaseModel):
     use_cleaned: bool = True
 
 @app.post("/api/ingest-stream")
-async def ingest_stream(req: IngestStreamRequest):
-    """SSE 流式入库，实时推送入库进度
+async def ingest_stream(req: IngestStreamRequest, _admin: User | None = Depends(require_admin)):
+    """SSE 流式入库，实时推送入库进度（管理员接口，理由同 /api/ingest）
 
     返回 SSE 事件流:
       {"type": "start", "total": N}
@@ -259,14 +402,22 @@ async def ingest_stream(req: IngestStreamRequest):
             }
 
         except Exception as e:
+            print(f"[ingest-stream][错误] {type(e).__name__}: {e}")
             yield {
                 "event": "error",
                 "data": json_mod.dumps(
-                    {"type": "error", "data": f"入库异常: {e}"}, ensure_ascii=False
+                    {"type": "error", "data": "入库过程中发生异常，请检查服务端日志"},
+                    ensure_ascii=False,
                 ),
             }
 
-    return EventSourceResponse(event_generator())
+    return EventSourceResponse(
+        event_generator(),
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ===== 助手消息落库（供 SSE 结束时调用）=====
@@ -275,6 +426,7 @@ def _persist_assistant_message(
     answer: str,
     sources,
     is_clarification: bool = False,
+    meta: dict | None = None,
 ) -> tuple[int, "datetime"] | None:
     """用独立会话保存助手回答，返回 (新消息 id, 落库时间)；没落库则 None。
 
@@ -314,6 +466,7 @@ def _persist_assistant_message(
             role="assistant",
             content=answer,
             sources=json.dumps(sources, ensure_ascii=False) if sources else None,
+            meta=meta or None,
             is_clarification=is_clarification,
         )
         db.add(msg)
@@ -334,34 +487,62 @@ def _persist_assistant_message(
         db.close()
 
 
-def _message_id_event(msg_id: int, created_at) -> dict:
-    """打包 SSE 的 `message_id` 事件。
-
-    data 是对象而不是裸 id：前端除了要 id 提交反馈，还要显示"系统回复时间"。
-    时间用库里那条记录的值，保证「刚生成」与「刷新后重读」显示同一个时间点。
-    created_at 理论上不会为 None（列有 default），真为 None 时前端会退回不显示，
-    所以这里不做特殊处理，如实透传。
-    """
+def _message_id_event(msg_id: int, created_at, elapsed_ms: int | None = None) -> dict:
+    """打包 SSE 的 `message_id` 事件（含落库时间与本轮准确耗时）。"""
     import json as json_mod
 
+    payload: dict = {
+        "id": msg_id,
+        "created_at": created_at.isoformat() if created_at else None,
+    }
+    if elapsed_ms is not None:
+        payload["elapsed_ms"] = max(0, int(elapsed_ms))
     return {
         "event": "message",
-        "data": json_mod.dumps(
-            {
-                "type": "message_id",
-                "data": {
-                    "id": msg_id,
-                    "created_at": created_at.isoformat() if created_at else None,
-                },
-            },
-            ensure_ascii=False,
-        ),
+        "data": json_mod.dumps({"type": "message_id", "data": payload}, ensure_ascii=False),
     }
+
+
+def _instant_title(question: str) -> str:
+    """新会话瞬时标题（避免在 SSE 开始前同步等 LLM 5~10 秒起标题）。"""
+    clean = " ".join((question or "").split())
+    return (clean[:18] + "…") if len(clean) > 18 else (clean or "新对话")
+
+
+async def _refresh_conversation_title(conversation_id: int, user_id: int, question: str) -> None:
+    """后台异步用 LLM 优化新会话标题，不阻塞首字流式输出。"""
+    try:
+        better = await asyncio.to_thread(generate_title, question)
+        better = (better or "").strip()[:100]
+        if not better:
+            return
+        from .models import Conversation
+
+        def _update():
+            db = SessionLocal()
+            try:
+                (
+                    db.query(Conversation)
+                    .filter(Conversation.id == conversation_id, Conversation.user_id == user_id)
+                    .update({Conversation.title: better}, synchronize_session=False)
+                )
+                db.commit()
+            finally:
+                db.close()
+
+        await asyncio.to_thread(_update)
+    except Exception as e:
+        print(f"[chat][提示] 后台更新会话标题失败（已忽略）: {type(e).__name__}: {e}")
 
 
 # ===== 流式问答 (SSE) =====
 @app.post("/api/chat")
-async def chat(req: ChatRequest, db: Session = Depends(get_db)):
+async def chat(
+    req: ChatRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    _rl: None = Depends(enforce_llm_rate_limit),
+):
     """流式问答接口（支持多轮上下文）
 
     返回 SSE 事件流，每条事件 data 为 JSON:
@@ -377,21 +558,61 @@ async def chat(req: ChatRequest, db: Session = Depends(get_db)):
     from .models import Conversation, ChatMessage
     import json as json_mod
 
+    started_at = time.monotonic()
+    raw_question = (req.question or "").strip()
+    attachments = list(req.attachments or [])
+    if not raw_question and not attachments:
+        raise HTTPException(status_code=400, detail="问题不能为空")
+
+    question = raw_question or "请结合我上传的医疗报告/检查图片内容，解读关键指标、异常项并给出就医与日常建议"
+    attachment_blocks: list[str] = []
+    attachment_tags: list[str] = []
+    for att in attachments:
+        tag_label = "图片" if att.kind == "image" else "报告"
+        attachment_tags.append(f"[已上传{tag_label}：{att.filename}]")
+        per_budget = max(2000, 7200 // max(1, len(attachments)))
+        selected_text = select_relevant_attachment_chunks(
+            att.extracted_text.strip(),
+            question,
+            max_chars=per_budget,
+        )
+        attachment_blocks.append(f"### {tag_label}：{att.filename}\n{selected_text}")
+    attachment_context = "\n\n".join(attachment_blocks)[:8000]
+    display_question = f"{' '.join(attachment_tags)}\n{raw_question}".strip() if attachment_tags else question
+
+    # ===== 急症安全网（阶段七）=====
+    # ⚠️ 必须排在"建会话 / 生成标题"之前：紧急情况下不该再花一次 LLM 调用去起标题，
+    # 更不该让用户等检索链路。命中即走确定性回答，完全不进 LangGraph。
+    emergency_hit = scan_emergency(question) if settings.emergency_gate_enabled else None
+    emergency_answer = build_emergency_answer(emergency_hit) if emergency_hit else None
+
     # 1. 处理会话：有ID则用已有，无ID则新建
+    # ⚠️ 归属校验是**整条链路的关键点**：历史读取（下面第 2 步）、用户消息落库、
+    # thread_config(conversation_id) 全都在它之后 ⇒ 这一处挡住，整条链路就都安全。
+    # 漏了它，别人可以"续写"你的会话，甚至读到你的 interrupt 快照并替你回答。
+    # 用 404 而非 403：403 等于承认"这个 id 存在但不是你的"，把会话 id 空间变成
+    # 可枚举的信息源；404 什么都不泄露。
     conversation = None
     is_new_conversation = False
 
     if req.conversation_id:
         conversation = db.query(Conversation).filter(
-            Conversation.id == req.conversation_id
+            Conversation.id == req.conversation_id,
+            Conversation.user_id == user.id,
         ).first()
         if not conversation:
             raise HTTPException(status_code=404, detail="会话不存在")
 
     if not conversation:
-        # 用 LLM 生成会话标题（同步 HTTP 调用，放线程池避免阻塞事件循环）
-        title = await asyncio.to_thread(generate_title, req.question)
-        conversation = Conversation(title=title)
+        # 新会话先用瞬时标题落库，确保 SSE <50ms 立即建立，不再因同步起标题卡顿 5~10 秒；
+        # 非急症会话在后台异步用 LLM 精修标题。
+        if emergency_answer:
+            title = "急症咨询"
+        elif not raw_question and attachments:
+            title = f"报告解读 · {attachments[0].filename}"[:28]
+        else:
+            title = _instant_title(question)
+        conversation = Conversation(title=title, user_id=user.id)
         db.add(conversation)
         db.flush()  # 获取 ID
         is_new_conversation = True
@@ -400,19 +621,36 @@ async def chat(req: ChatRequest, db: Session = Depends(get_db)):
     history_msgs = (
         db.query(ChatMessage)
         .filter(ChatMessage.conversation_id == conversation.id)
-        .order_by(ChatMessage.created_at.asc())
+        .order_by(ChatMessage.id.asc())
         .all()
     )
     history = [
-        {"role": m.role, "content": m.content}
+        {"id": m.id, "role": m.role, "content": m.content}
         for m in history_msgs
     ]
+    if history and settings.history_token_budget_enabled and emergency_answer is None:
+        cursor = conversation.history_summary_cursor or 0
+        history, summary, latest = prepare_history(
+            history, question, conversation.history_summary or [], cursor,
+            recent_budget=settings.history_recent_tokens,
+            archive_budget=settings.history_archive_tokens if settings.history_summary_enabled else 0,
+        )
+        if settings.history_summary_enabled and latest > cursor:
+            # 同一会话并发时，较早的请求不能覆盖更新的摘要。
+            db.query(Conversation).filter(
+                Conversation.id == conversation.id,
+                Conversation.user_id == user.id,
+                Conversation.history_summary_cursor < latest,
+            ).update({
+                Conversation.history_summary: summary,
+                Conversation.history_summary_cursor: latest,
+            }, synchronize_session=False)
 
     # 3. 保存用户消息
     user_msg = ChatMessage(
         conversation_id=conversation.id,
         role="user",
-        content=req.question,
+        content=display_question,
     )
     db.add(user_msg)
     db.commit()  # 立即提交，确保会话和用户消息持久化（不依赖 SSE 流完成）
@@ -420,36 +658,87 @@ async def chat(req: ChatRequest, db: Session = Depends(get_db)):
     # commit 后 conversation 对象过期，记录 ID 供后续使用
     conversation_id = conversation.id
 
+    # ⚠️ detached 实例坑（阶段五）：get_current_user 用的是**请求作用域**的 db session，
+    # 而下面的 event_generator 在 session 关闭之后才迭代。所以**不要**在生成器里访问
+    # `user.id` —— 那时 user 已与 session 解绑，会抛 DetachedInstanceError。
+    # 需要在流里用到当前用户时，必须在这里先取出标量（int），生成器内只用它。
+    # （与上一句"commit 后对象过期"同理，机制不同：那边是 expire，这边是 detach，
+    # 后果都是拿不到属性。）
+    # 长期记忆按用户分桶（T57）正是这种用法：先取 user_id，再传进 stream_answer。
+    user_id = user.id
+
+    # 读取用户结构化健康档案（年龄/性别/身高体重/临床病史），注入问答链路
+    from .patient_profile import format_profile_for_prompt, get_profile
+
+    patient_profile_text = format_profile_for_prompt(await asyncio.to_thread(get_profile, user_id))
+
     # 4. 流式生成回答（阶段二：有挂起的澄清中断 → 本条消息作为 resume 值恢复图）
+    # 急症分支不建图、不建流：下面 event_generator 会直接产出确定性文本。
     from .graph import get_graph, thread_config, astream_resume
 
     config = thread_config(conversation_id)
     resuming = False
-    if settings.graph_checkpointer_enabled:
-        # 暂停中的图 next 非空（只有 interrupt 会造成这种状态）。
-        # ⚠️ 必须走 aget_state：AsyncSqliteSaver 的同步方法在事件循环线程
-        # 调用会抛 InvalidStateError，而本端点整体跑在事件循环上。
-        snapshot = await (await get_graph()).aget_state(config)
-        resuming = bool(snapshot and snapshot.next)
+    stream = None
+    if emergency_answer is None:
+        if settings.graph_checkpointer_enabled:
+            # 暂停中的图 next 非空（只有 interrupt 会造成这种状态）。
+            # ⚠️ 必须走 aget_state：AsyncSqliteSaver 的同步方法在事件循环线程
+            # 调用会抛 InvalidStateError，而本端点整体跑在事件循环上。
+            snapshot = await (await get_graph()).aget_state(config)
+            resuming = bool(snapshot and snapshot.next)
 
-    if resuming:
-        stream = astream_resume(req.question, history, config)
-    else:
-        stream = stream_answer(req.question, history, config=config)
+        if resuming:
+            # resume 路径的 user_id 来自 checkpoint 里的 state（首轮写入后持久化），
+            # 不需要重传 —— 同一 thread 只可能属于同一个用户。
+            resume_reply = (
+                f"{question}\n\n[补充上传资料]\n{attachment_context[:1500]}"
+                if attachment_context
+                else question
+            )
+            stream = astream_resume(resume_reply, history, config)
+        else:
+            stream = stream_answer(
+                question,
+                history,
+                config=config,
+                user_id=user_id,
+                patient_profile=patient_profile_text,
+                attachment_context=attachment_context,
+            )
 
-    # 5. 收集完整回答与 sources
+    # 5. 收集完整回答、sources 与展示元数据（思考过程/用时/检索链路/耗时等，持久化到 chat_messages.meta）
     full_answer = ""
     sources_data = None
+    reasoning_acc = ""
+    rewrite_val = ""
+    trace_acc: list[dict] = []
+    timings_acc: list[dict] = []
+
+    def _build_meta(elapsed_ms: int | None = None, emergency_info: dict | None = None) -> dict | None:
+        m: dict = {}
+        if reasoning_acc.strip():
+            m["reasoning"] = reasoning_acc.strip()[:12000]
+        if rewrite_val:
+            m["rewrite"] = rewrite_val
+        if trace_acc:
+            m["trace"] = trace_acc
+        if timings_acc:
+            m["timings"] = timings_acc
+        if elapsed_ms is not None:
+            m["elapsed_ms"] = max(0, int(elapsed_ms))
+        if emergency_info:
+            m["emergency"] = emergency_info
+        return m or None
 
     async def event_generator():
-        nonlocal full_answer, sources_data
+        nonlocal full_answer, sources_data, reasoning_acc, rewrite_val, trace_acc, timings_acc
 
         # 落库是否已在正常路径完成 —— 正常路径要先落库、再用 message_id 推事件，
         # 所以不能把落库一律塞在 finally 里（finally 里 yield 在被取消时会炸）。
         # finally 只兜「异常 / 客户端断开」这两条没走到落库的路。
         saved = False
 
-        # 新会话先推送会话ID
+        # 新会话先推送会话ID，并在后台异步精修会话标题
         if is_new_conversation:
             yield {
                 "event": "message",
@@ -458,87 +747,213 @@ async def chat(req: ChatRequest, db: Session = Depends(get_db)):
                     ensure_ascii=False,
                 ),
             }
+            if emergency_answer is None:
+                asyncio.create_task(_refresh_conversation_title(conversation_id, user_id, question))
 
-        try:
-            # 流空闲看门狗（理由见 config.sse_idle_timeout_sec 与 _watchdog_iter）：
-            # `llm_timeout_sec` 对流式响应不是墙钟上限，卡住的流能拖到几十分钟。
-            # 前端 `Chat.tsx` 另有一层 105s 的对称兜底（阈值更大，让后端先收尾）。
-            idle = settings.sse_idle_timeout_sec
-            async for payload, timed_out in _watchdog_iter(stream, idle):
-                if timed_out:
-                    print(f"[chat] 流空闲超过 {idle:.0f}s，主动收尾")
-                    full_answer = (
-                        full_answer + IDLE_TIMEOUT_PARTIAL
-                        if full_answer else IDLE_TIMEOUT_NO_CONTENT
-                    )
-                    # 复用 correction 出口（前端整段替换、落库用修正后的文本），
-                    # 这是已经打通的唯一"覆盖而不是追加"的通道。
+        # ===== 急症分支（阶段七）=====
+        # 确定性文本，不迭代图的流；先推显式 emergency 事件让前端精准展示急救卡，
+        # 再分段推送 token，末尾补推 elapsed、sources=[] 与 message_id 正常收口。
+        if emergency_answer is not None:
+            em_info = {
+                "category": emergency_hit.category,
+                "matched": emergency_hit.matched,
+            }
+            yield {
+                "event": "message",
+                "data": json_mod.dumps({"type": "emergency", "data": em_info}, ensure_ascii=False),
+            }
+            for i in range(0, len(emergency_answer), 18):
+                yield {
+                    "event": "message",
+                    "data": json_mod.dumps(
+                        {"type": "token", "data": emergency_answer[i:i + 18]},
+                        ensure_ascii=False,
+                    ),
+                }
+                await asyncio.sleep(0.012)
+            elapsed_ms = int((time.monotonic() - started_at) * 1000)
+            yield {
+                "event": "message",
+                "data": json_mod.dumps({"type": "elapsed", "data": elapsed_ms}, ensure_ascii=False),
+            }
+            yield {
+                "event": "message",
+                "data": json_mod.dumps({"type": "sources", "data": []}, ensure_ascii=False),
+            }
+            full_answer = emergency_answer
+            saved_msg = await asyncio.to_thread(
+                _persist_assistant_message,
+                conversation_id,
+                full_answer,
+                [],
+                False,
+                _build_meta(elapsed_ms=elapsed_ms, emergency_info=em_info),
+            )
+            if saved_msg:
+                yield _message_id_event(*saved_msg, elapsed_ms=elapsed_ms)
+            await asyncio.to_thread(
+                record_run,
+                kind="chat",
+                status="emergency",
+                user_id=user_id,
+                question=question,
+                answer=full_answer,
+                elapsed_ms=elapsed_ms,
+                model="rules",
+                sources_count=0,
+                trace=[{"step": "safety", "category": emergency_hit.category,
+                        "matched": emergency_hit.matched}],
+            )
+            return
+
+        # 立即推送初始思考阶段，让前端 <50ms 呈现实时思考状态而非空白等待
+        yield {
+            "event": "message",
+            "data": json_mod.dumps(
+                {"type": "stage", "data": "正在理解问题并准备检索…"},
+                ensure_ascii=False,
+            ),
+        }
+
+        run_status = "ok"
+        run_error: str | None = None
+
+        with use_user_llm_context(user_id):
+            try:
+                # 流空闲看门狗（理由见 config.sse_idle_timeout_sec 与 _watchdog_iter）：
+                idle = settings.sse_idle_timeout_sec
+                async for payload, timed_out in _watchdog_iter(stream, idle):
+                    if timed_out:
+                        run_status = "timeout"
+                        print(f"[chat] 流空闲超过 {idle:.0f}s，主动收尾")
+                        full_answer = (
+                            full_answer + IDLE_TIMEOUT_PARTIAL
+                            if full_answer else IDLE_TIMEOUT_NO_CONTENT
+                        )
+                        yield {
+                            "event": "message",
+                            "data": json_mod.dumps(
+                                {"type": "correction",
+                                 "data": {"answer": full_answer,
+                                          "invalid_citations": [],
+                                          "verdict": "stream_idle_timeout"}},
+                                ensure_ascii=False,
+                            ),
+                        }
+                        yield {
+                            "event": "message",
+                            "data": json_mod.dumps({"type": "sources", "data": []}, ensure_ascii=False),
+                        }
+                        break
+
+                    # 解析 payload 收集完整回答、思考过程、检索链路与 sources
+                    clarify_text = None
+                    try:
+                        evt = json_mod.loads(payload)
+                        etype = evt.get("type")
+                        if etype == "token":
+                            full_answer += evt["data"]
+                        elif etype == "reasoning" and isinstance(evt.get("data"), str):
+                            reasoning_acc += evt["data"]
+                        elif etype == "rewrite" and isinstance(evt.get("data"), str):
+                            rewrite_val = evt["data"]
+                        elif etype == "trace" and isinstance(evt.get("data"), list):
+                            trace_acc = evt["data"]
+                        elif etype == "timings" and isinstance(evt.get("data"), list):
+                            timings_acc = evt["data"]
+                        elif etype == "correction":
+                            full_answer = (evt.get("data") or {}).get("answer") or full_answer
+                        elif etype == "sources":
+                            sources_data = evt["data"]
+                        elif etype == "clarification_request":
+                            clarify_text = (evt.get("data") or {}).get("message", "")
+                    except Exception:
+                        pass
+
+                    yield {"event": "message", "data": payload}
+
+                    if clarify_text is not None:
+                        full_answer = clarify_text
+                        elapsed_ms = int((time.monotonic() - started_at) * 1000)
+                        yield {
+                            "event": "message",
+                            "data": json_mod.dumps({"type": "elapsed", "data": elapsed_ms}, ensure_ascii=False),
+                        }
+                        saved_msg = await asyncio.to_thread(
+                            _persist_assistant_message,
+                            conversation_id,
+                            clarify_text,
+                            [],
+                            True,
+                            _build_meta(elapsed_ms=elapsed_ms),
+                        )
+                        saved = True
+                        if saved_msg:
+                            yield _message_id_event(*saved_msg, elapsed_ms=elapsed_ms)
+
+                # 正常收尾：推本轮准确耗时并落库拿到 message_id 再推前端。
+                if not saved:
+                    elapsed_ms = int((time.monotonic() - started_at) * 1000)
                     yield {
                         "event": "message",
-                        "data": json_mod.dumps(
-                            {"type": "correction",
-                             "data": {"answer": full_answer,
-                                      "invalid_citations": [],
-                                      "verdict": "stream_idle_timeout"}},
-                            ensure_ascii=False,
-                        ),
+                        "data": json_mod.dumps({"type": "elapsed", "data": elapsed_ms}, ensure_ascii=False),
                     }
-                    break
+                    saved_msg = await asyncio.to_thread(
+                        _persist_assistant_message,
+                        conversation_id,
+                        full_answer,
+                        sources_data,
+                        False,
+                        _build_meta(elapsed_ms=elapsed_ms),
+                    )
+                    saved = True
+                    if saved_msg:
+                        yield _message_id_event(*saved_msg, elapsed_ms=elapsed_ms)
 
-                # 解析 payload 收集完整回答和 sources
-                try:
-                    evt = json_mod.loads(payload)
-                    if evt.get("type") == "token":
-                        full_answer += evt["data"]
-                    elif evt.get("type") == "correction":
-                        # 引用编号被程序剥除 / 追加了忠实性提示（阶段四）→ 落库必须用
-                        # 修正后的文本。否则页面显示修正版、库里存原始版，刷新后假编号
-                        # 复活（页面与库不一致是最糟的形态，排查时会被当成"随机复现"）。
-                        full_answer = (evt.get("data") or {}).get("answer") or full_answer
-                    elif evt.get("type") == "sources":
-                        sources_data = evt["data"]
-                    elif evt.get("type") == "clarification_request":
-                        # 中断不是错误：把追问话术作为助手消息落库（刷新页面后
-                        # 仍可见，后续回复才有上下文）；message_id 一并回传。
-                        msg_text = (evt.get("data") or {}).get("message", "")
-                        saved_msg = _persist_assistant_message(
-                            conversation_id, msg_text, [], is_clarification=True
-                        )
-                        saved = True   # 落库在此完成，别让 finally 再补一条
-                        if saved_msg:
-                            yield _message_id_event(*saved_msg)
-                except Exception:
-                    pass
+            except asyncio.CancelledError:
+                run_status = "error"
+                run_error = "client_disconnected"
+                print("[chat] 客户端断开连接，保存已生成的部分回答")
+                raise
+            except Exception as e:
+                run_status = "error"
+                run_error = f"{type(e).__name__}: {e}"
+                print(f"[chat][错误] 流式问答异常: {run_error}")
+                yield {
+                    "event": "error",
+                    "data": json_mod.dumps(
+                        {"type": "error", "data": "服务暂时异常，请稍后重试"}, ensure_ascii=False
+                    ),
+                }
+            finally:
+                final_elapsed_ms = int((time.monotonic() - started_at) * 1000)
+                if not saved:
+                    _persist_assistant_message(
+                        conversation_id,
+                        full_answer,
+                        sources_data,
+                        False,
+                        _build_meta(elapsed_ms=final_elapsed_ms),
+                    )
+                record_run(
+                    kind="chat",
+                    status=run_status,
+                    user_id=user_id,
+                    question=question,
+                    answer=full_answer,
+                    elapsed_ms=final_elapsed_ms,
+                    model=get_value("llm.model", settings.llm_model),
+                    sources_count=len(sources_data or []),
+                    error=run_error,
+                )
 
-                yield {"event": "message", "data": payload}
-
-            # 正常收尾：先落库拿到 message_id，再把它推给前端。
-            # 顺序不能反 —— 前端拿到 id 就会把它挂到最后一条助手消息上，
-            # 用来渲染 👍/👎。推早了 id 还没生成，推晚了自己这条流已经关了。
-            saved_msg = _persist_assistant_message(conversation_id, full_answer, sources_data)
-            saved = True
-            if saved_msg:
-                yield _message_id_event(*saved_msg)
-
-        except asyncio.CancelledError:
-            # 客户端中途断开：已生成的部分回答同样要落库，随后向上抛出以正常关闭流
-            print("[chat] 客户端断开连接，保存已生成的部分回答")
-            raise
-        except Exception as e:
-            yield {
-                "event": "error",
-                "data": json_mod.dumps(
-                    {"type": "error", "data": f"服务异常: {e}"}, ensure_ascii=False
-                ),
-            }
-        finally:
-            # 兜底：报错或取消时还没落库，用独立会话补一条，避免这段回答凭空消失。
-            # 这里刻意用同步调用：generator 被取消时 await 可能再次被打断，
-            # 而单独的 INSERT 只有毫秒级，不会明显拖慢事件循环。
-            if not saved:
-                _persist_assistant_message(conversation_id, full_answer, sources_data)
-
-    return EventSourceResponse(event_generator())
+    return EventSourceResponse(
+        event_generator(),
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # 入口

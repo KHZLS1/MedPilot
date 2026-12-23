@@ -27,16 +27,30 @@ top_score 0.999 —— 追问分支压根不触发，#5/#7/#9 连带失败，还
 
 跑法（Milvus 与后端已启动）：
   python scripts/test_clarify_e2e.py [--base http://localhost:8000]
+
+⚠️ 阶段五起接口要求鉴权（T57）
+    脚本开跑时用 `_auth_token.mint_token("user")` 现建一条临时普通用户 ——
+    本脚本只碰 /api/chat 与 /api/conversations，都是 user 级接口。
+    因此它必须与后端连**同一个 MySQL 库**（都读 backend/.env）。
+    顺带的好处：临时用户是干净的，不会有上次跑残留的会话干扰断言。
 """
 import argparse
+import atexit
 import json
 import sys
 from pathlib import Path
 
 import requests
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _auth_token import auth_headers, drop_user, mint_token  # noqa: E402
+
 BASE = "http://localhost:8000"
 TIMEOUT = 180   # 单轮 SSE 总时长上限（改写+检索+生成）
+
+# 凭证统一由 Session 注入，避免每处调用各写一遍 headers。
+_session = requests.Session()
 
 # 真·库外问题：实测 top_score=0.137 < 闸门 0.30 → evidence=none → 触发追问
 OOC_QUESTION = "库欣病经蝶窦手术后的皮质醇缓解判定标准是什么"
@@ -50,7 +64,7 @@ def post_chat(question: str, conversation_id: int | None = None):
     """POST /api/chat 并解析 SSE，返回 (events, conversation_id)"""
     events = []
     conv_id = conversation_id
-    resp = requests.post(
+    resp = _session.post(
         f"{BASE}/api/chat",
         json={"question": question, "conversation_id": conversation_id},
         stream=True,
@@ -135,7 +149,12 @@ def main():
     args = ap.parse_args()
     BASE = args.base
 
-    r = requests.get(f"{BASE}/api/health", timeout=10)
+    # 临时普通用户：本脚本只打 user 级接口。退出时删号（会话随外键级联清掉）。
+    token, username = mint_token("user")
+    _session.headers.update(auth_headers(token))
+    atexit.register(drop_user, username)
+
+    r = _session.get(f"{BASE}/api/health", timeout=10)
     r.raise_for_status()
     print(f"后端健康: {r.json()}\n")
 
@@ -188,7 +207,7 @@ def main():
 
     # ===== #9 澄清气泡落库 =====
     print(f"\n== #9 澄清气泡落库（conv {conv1}） ==")
-    r = requests.get(f"{BASE}/api/conversations/{conv1}/messages", timeout=30)
+    r = _session.get(f"{BASE}/api/conversations/{conv1}/messages", timeout=30)
     msgs = r.json()["messages"]
     clarify_saved = any(
         m["role"] == "assistant" and "暂时没有找到" in m["content"] for m in msgs

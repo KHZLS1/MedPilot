@@ -1,0 +1,257 @@
+<mxfile host="app.diagrams.net" modified="2026-12-23T09:15:00.000Z" agent="Antigravity" version="24.7.17" type="device">
+  <diagram id="medical-rag-arch" name="系统架构图">
+    <mxGraphModel dx="1540" dy="1060" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1480" pageHeight="1000" math="0" shadow="0" background="#FFFFFF">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+
+        <!-- ==================== 纯白画布底板（兼容 GitHub 浅色与深色模式） ==================== -->
+        <mxCell id="bg" value="" style="rounded=0;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=none;" vertex="1" parent="1">
+          <mxGeometry x="0" y="0" width="1480" height="996" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== 顶部标题区 ==================== -->
+        <mxCell id="title" value="&lt;b style=&quot;font-size:22px;color:#0F172A;&quot;&gt;中文医疗知识问答与就医导航助手 · 系统架构图&lt;/b&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="240" y="16" width="1000" height="32" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="LangGraph 循证多智能体编排  ·  Milvus 2.5 混合检索与精排  ·  多模态报告/扫描 PDF OCR  ·  双模语音问诊  ·  个人健康档案趋势  ·  智能分诊与挂号闭环" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=12;fontColor=#475569;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="140" y="48" width="1200" height="22" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== LAYER 1: 前端工作台 (y=86..222) ==================== -->
+        <mxCell id="l1_box" value="" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0F9FF;strokeColor=#7DD3FC;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry x="40" y="86" width="1400" height="136" as="geometry" />
+        </mxCell>
+        <mxCell id="l1_tag" value="&lt;b&gt;① 前端工作台 · React 18 + TypeScript + Vite&lt;/b&gt;" style="rounded=1;arcSize=50;whiteSpace=wrap;html=1;fillColor=#0284C7;strokeColor=none;fontColor=#FFFFFF;fontSize=12;fontFamily=Microsoft YaHei;spacingLeft=10;spacingRight=10;" vertex="1" parent="1">
+          <mxGeometry x="58" y="96" width="310" height="26" as="geometry" />
+        </mxCell>
+        <mxCell id="l1_meta" value="浅色 / 深色主题 · 响应式布局 · 原生 SVG 趋势图 · Web Audio 16kHz 录音" style="text;html=1;strokeColor=none;fillColor=none;align=right;verticalAlign=middle;fontSize=11;fontColor=#0369A1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="940" y="98" width="480" height="22" as="geometry" />
+        </mxCell>
+
+        <mxCell id="l1_c1" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;门户登录与账号隔离&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;项目介绍门户 · 登录 / 注册&lt;br/&gt;JWT 会话管理 · 修改密码&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#BAE6FD;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="134" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l1_c2" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;循证问诊工作台&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;SSE 实时思考 · [1][2] 原文溯源&lt;br/&gt;语音 ASR/TTS · 拖拽/粘贴报告图片&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#BAE6FD;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="336" y="134" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l1_c3" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;档案 · 指标趋势 · 计算器&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;BMI/慢病/过敏 · 14 项趋势曲线&lt;br/&gt;5 项临床公式 · SOAP 门诊小结&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#BAE6FD;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="612" y="134" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l1_c4" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;智能分诊与就医导航&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;问诊一键分诊 · 乐观锁挂号预约&lt;br/&gt;高德 / 百度附近医院与急诊导航&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#BAE6FD;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="888" y="134" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l1_c5" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;模型中心与运维大屏&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;8+ 厂商配置 · 跨厂商多模态混搭&lt;br/&gt;运维观测 / 排班管理 / 五屏数据大屏&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#BAE6FD;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="1164" y="134" width="256" height="72" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== LAYER 2: FastAPI 业务网关 (y=270..406) ==================== -->
+        <mxCell id="l2_box" value="" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0FDFA;strokeColor=#5EEAD4;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry x="40" y="270" width="1400" height="136" as="geometry" />
+        </mxCell>
+        <mxCell id="l2_tag" value="&lt;b&gt;② FastAPI 业务网关 · 安全守卫与多模态引擎（51 条受保护路由）&lt;/b&gt;" style="rounded=1;arcSize=50;whiteSpace=wrap;html=1;fillColor=#0D9488;strokeColor=none;fontColor=#FFFFFF;fontSize=12;fontFamily=Microsoft YaHei;spacingLeft=10;spacingRight=10;" vertex="1" parent="1">
+          <mxGeometry x="58" y="280" width="424" height="26" as="geometry" />
+        </mxCell>
+        <mxCell id="l2_meta" value="Nginx 无缓冲 SSE 代理 · REST + EventSourceResponse · 异步线程池隔离" style="text;html=1;strokeColor=none;fillColor=none;align=right;verticalAlign=middle;fontSize=11;fontColor=#0F766E;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="940" y="282" width="480" height="22" as="geometry" />
+        </mxCell>
+
+        <mxCell id="l2_c1" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;Fail-Closed 安全层&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;bcrypt + HS256 JWT · 越权 404 防枚举&lt;br/&gt;登录防爆破 · 滑动窗口限流 (40/min)&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#99F6E4;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="318" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l2_c2" value="&lt;b style=&quot;font-size:13px;color:#B91C1C;&quot;&gt;急症 120 安全网&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#7F1D1D;&quot;&gt;胸痛 / 卒中 / 大出血秒级短路拦截&lt;br/&gt;纯科普语义自动豁免 · 不误杀正常咨询&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FEF2F2;strokeColor=#FCA5A5;strokeWidth=1.3;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="336" y="318" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l2_c3" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;多模态报告与语音引擎&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;PyMuPDF 扫描 PDF OCR · VLM 识图&lt;br/&gt;长报告异常分块 · 14 项指标抽取 · ASR&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#99F6E4;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="612" y="318" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l2_c4" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;临床计算与分诊预约&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;5 项纯代码临床公式（零大模型误差）&lt;br/&gt;7 天排班自动续期 · 乐观锁预约挂号&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#99F6E4;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="888" y="318" width="256" height="72" as="geometry" />
+        </mxCell>
+        <mxCell id="l2_c5" value="&lt;b style=&quot;font-size:13px;color:#0F172A;&quot;&gt;AI 热配置与多用户隔离&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;Fernet 密钥加密 · ContextVar 个人隔离&lt;br/&gt;Prompt 热更新 · 跨厂商视觉/语音复用&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#99F6E4;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="1164" y="318" width="256" height="72" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 1 <-> Layer 2 干净边界间连线（不穿过任何标题标签） -->
+        <mxCell id="e_12_1" value="JWT / REST" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0284C7;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#0369A1;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.106;exitY=1;exitDx=0;exitDy=0;entryX=0.106;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l1_box" target="l2_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_12_2" value="SSE 流式问答" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0D9488;strokeWidth=1.8;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#0F766E;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.303;exitY=1;exitDx=0;exitDy=0;entryX=0.303;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l1_box" target="l2_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_12_3" value="报告 / 图片 / 音频" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0D9488;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#0F766E;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l1_box" target="l2_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_12_4" value="分诊 / 挂号" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0284C7;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#0369A1;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.697;exitY=1;exitDx=0;exitDy=0;entryX=0.697;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l1_box" target="l2_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_12_5" value="模型配置 / 观测" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0284C7;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#0369A1;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.894;exitY=1;exitDx=0;exitDy=0;entryX=0.894;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l1_box" target="l2_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== LAYER 3: LangGraph 循证多智能体编排核心 (y=452..766) ==================== -->
+        <mxCell id="l3_box" value="" style="rounded=1;arcSize=6;whiteSpace=wrap;html=1;fillColor=#EEF2FF;strokeColor=#818CF8;strokeWidth=1.6;" vertex="1" parent="1">
+          <mxGeometry x="40" y="452" width="1400" height="314" as="geometry" />
+        </mxCell>
+        <mxCell id="l3_tag" value="&lt;b&gt;③ LangGraph 循证多智能体编排引擎（app/graph.py）&lt;/b&gt;" style="rounded=1;arcSize=50;whiteSpace=wrap;html=1;fillColor=#4F46E5;strokeColor=none;fontColor=#FFFFFF;fontSize=12;fontFamily=Microsoft YaHei;spacingLeft=10;spacingRight=10;" vertex="1" parent="1">
+          <mxGeometry x="58" y="462" width="370" height="26" as="geometry" />
+        </mxCell>
+        <mxCell id="l3_meta" value="对话行为策略矩阵 · 节点级 RetryPolicy &amp; Command 降级 · 90s SSE 空闲看门狗" style="text;html=1;strokeColor=none;fillColor=none;align=right;verticalAlign=middle;fontSize=11;fontColor=#4338CA;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="880" y="464" width="540" height="22" as="geometry" />
+        </mxCell>
+
+        <!-- 3.1 意图门控 (x=60..174) -->
+        <mxCell id="g_intent" value="&lt;b style=&quot;font-size:12.5px;color:#1E1B4B;&quot;&gt;意图门控&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10.5px;color:#475569;&quot;&gt;intent 规则门&lt;br/&gt;附报告必走医学&lt;/span&gt;" style="rounded=1;arcSize=18;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#6366F1;strokeWidth=1.5;shadow=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="60" y="540" width="114" height="76" as="geometry" />
+        </mxCell>
+
+        <!-- 3.2 检索子图容器 (x=222..680) -->
+        <mxCell id="g_sub_box" value="" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#6366F1;strokeWidth=1.3;dashed=1;dashPattern=6 4;" vertex="1" parent="1">
+          <mxGeometry x="222" y="502" width="458" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="g_sub_title" value="&lt;b&gt;检索子图（强契约 RetrievalInput / RetrievalOutput · 唯一检索事实来源）&lt;/b&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;fontSize=11;fontColor=#4338CA;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="234" y="508" width="436" height="20" as="geometry" />
+        </mxCell>
+
+        <mxCell id="g_rewrite" value="&lt;b style=&quot;font-size:12px;color:#0F172A;&quot;&gt;查询改写&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;rewrite&lt;br/&gt;dialogue_act&lt;br/&gt;focus_entity&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#A5B4FC;strokeWidth=1.2;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="234" y="538" width="94" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="g_route" value="&lt;b style=&quot;font-size:12px;color:#0F172A;&quot;&gt;来源路由&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;route&lt;br/&gt;公共医学库&lt;br/&gt;/ 上传文档&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#A5B4FC;strokeWidth=1.2;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="346" y="538" width="88" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="g_retrieve" value="&lt;b style=&quot;font-size:12px;color:#0F172A;&quot;&gt;混合召回&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;retrieve&lt;br/&gt;BM25 + BGE&lt;br/&gt;两路 Top-20&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#A5B4FC;strokeWidth=1.2;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="452" y="538" width="100" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="g_rerank" value="&lt;b style=&quot;font-size:12px;color:#0F172A;&quot;&gt;精排闸门&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10px;color:#475569;&quot;&gt;rerank&lt;br/&gt;Cross-Encoder&lt;br/&gt;Top-5 &amp; 阈值&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#A5B4FC;strokeWidth=1.2;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="570" y="538" width="98" height="84" as="geometry" />
+        </mxCell>
+
+        <mxCell id="e_sub1" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#6366F1;strokeWidth=1.4;endArrow=classic;" edge="1" parent="1" source="g_rewrite" target="g_route">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_sub2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#6366F1;strokeWidth=1.4;endArrow=classic;" edge="1" parent="1" source="g_route" target="g_retrieve">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_sub3" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#6366F1;strokeWidth=1.4;endArrow=classic;" edge="1" parent="1" source="g_retrieve" target="g_rerank">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- 3.3 背景注入与证据评估 (x=714..936) -->
+        <mxCell id="g_aug_box" value="" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#FAF5FF;strokeColor=#C084FC;strokeWidth=1.3;" vertex="1" parent="1">
+          <mxGeometry x="714" y="502" width="222" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="g_aug_title" value="&lt;b&gt;背景注入与证据评估&lt;/b&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=11;fontColor=#7E22CE;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="724" y="508" width="202" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="g_recall" value="recall · 健康档案与长期记忆注入" style="rounded=1;arcSize=24;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#D8B4FE;fontSize=10.5;fontColor:#3B0764;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="726" y="534" width="198" height="28" as="geometry" />
+        </mxCell>
+        <mxCell id="g_tool" value="tool · 确定性医学公式计算" style="rounded=1;arcSize=24;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#D8B4FE;fontSize=10.5;fontColor:#3B0764;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="726" y="568" width="198" height="28" as="geometry" />
+        </mxCell>
+        <mxCell id="g_grade" value="grade · 证据充分性分级路由" style="rounded=1;arcSize=24;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#D8B4FE;fontSize=10.5;fontColor:#3B0764;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="726" y="602" width="198" height="28" as="geometry" />
+        </mxCell>
+
+        <!-- 3.4 循证流式生成与忠实性核查 (x=996..1420) -->
+        <mxCell id="g_gen_box" value="" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#34D399;strokeWidth=1.3;" vertex="1" parent="1">
+          <mxGeometry x="996" y="502" width="424" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="g_gen_title" value="&lt;b&gt;循证流式生成与忠实性校验&lt;/b&gt;" style="text;html=1;strokeColor=none;fillColor=none;align=center;verticalAlign=middle;fontSize=11;fontColor=#047857;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="1010" y="508" width="396" height="20" as="geometry" />
+        </mxCell>
+        <mxCell id="g_generate" value="&lt;b style=&quot;font-size:12px;color:#064E3B;&quot;&gt;流式生成 generate&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10px;color:#065F46;&quot;&gt;ReasoningChatOpenAI&lt;br/&gt;深度思考流 + 正文 + [1][2] 引用&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#6EE7B7;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="1012" y="538" width="182" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="g_ground" value="&lt;b style=&quot;font-size:12px;color:#064E3B;&quot;&gt;忠实性校验 ground_check&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10px;color:#065F46;&quot;&gt;L1 剥除越界/自省假引用&lt;br/&gt;L2 逐句核查 · correction 修正&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#6EE7B7;strokeWidth=1.2;shadow=1;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="1226" y="538" width="178" height="84" as="geometry" />
+        </mxCell>
+        <mxCell id="e_gen_gnd" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#059669;strokeWidth=1.6;endArrow=classic;" edge="1" parent="1" source="g_generate" target="g_ground">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- 3.5 底部三块无交叉辅路 (y=680..746) -->
+        <mxCell id="g_fallback" value="&lt;b style=&quot;font-size:12px;color:#334155;&quot;&gt;闲聊 / 无资料兜底（chat / insufficient）&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10.5px;color:#475569;&quot;&gt;纯寒暄直接回复 · 无资料严禁编造 [1] + 确定性免责声明&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#94A3B8;strokeWidth=1.3;fontFamily=Microsoft YaHei;spacing=5;" vertex="1" parent="1">
+          <mxGeometry x="222" y="680" width="310" height="66" as="geometry" />
+        </mxCell>
+
+        <mxCell id="g_clarify" value="&lt;b style=&quot;font-size:12px;color:#B45309;&quot;&gt;人工澄清中断（human_review · interrupt()）&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10.5px;color:#92400E;&quot;&gt;证据不足时不硬答 → 状态落盘暂停 → 用户补充后回边重检索 ⟲&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFBEB;strokeColor=#F59E0B;strokeWidth=1.4;shadow=1;fontFamily=Microsoft YaHei;spacing=5;" vertex="1" parent="1">
+          <mxGeometry x="592" y="680" width="344" height="66" as="geometry" />
+        </mxCell>
+
+        <mxCell id="g_output" value="&lt;b style=&quot;font-size:12px;color:#0F172A;&quot;&gt;SSE 实时推送与元数据持久化&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:10.5px;color:#475569;&quot;&gt;推送 reasoning / token / sources / timings / elapsed → 落库 chat_messages.meta&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#34D399;strokeWidth=1.3;shadow=1;fontFamily=Microsoft YaHei;spacing=5;" vertex="1" parent="1">
+          <mxGeometry x="996" y="680" width="424" height="66" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 3 精准正交无交叉连线 -->
+        <mxCell id="e_g1" value="医学" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#4F46E5;strokeWidth=1.7;endArrow=classic;fontSize=10.5;fontColor=#4338CA;fontFamily=Microsoft YaHei;labelBackgroundColor=#EEF2FF;" edge="1" parent="1" source="g_intent" target="g_sub_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_g2" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#7E22CE;strokeWidth=1.7;endArrow=classic;" edge="1" parent="1" source="g_sub_box" target="g_aug_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_g3" value="有证据&lt;br/&gt;/ 报告" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#059669;strokeWidth=1.8;endArrow=classic;fontSize=10;fontColor=#047857;fontFamily=Microsoft YaHei;labelBackgroundColor=#EEF2FF;" edge="1" parent="1" source="g_aug_box" target="g_gen_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_g_chat" value="寒暄" style="edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;strokeColor=#64748B;strokeWidth=1.4;endArrow=classic;fontSize=10.5;fontColor=#475569;fontFamily=Microsoft YaHei;labelBackgroundColor=#EEF2FF;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0;entryY=0.5;entryDx=0;entryDy=0;" edge="1" parent="1" source="g_intent" target="g_fallback">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_g_clarify" value="无资料 &amp; 可追问" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#D97706;strokeWidth=1.5;endArrow=classic;fontSize=10;fontColor=#B45309;fontFamily=Microsoft YaHei;labelBackgroundColor=#EEF2FF;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.677;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="g_aug_box" target="g_clarify">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_g_requery" value="补充重检" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#D97706;strokeWidth=1.4;dashed=1;dashPattern=5 4;endArrow=classic;fontSize=10;fontColor=#B45309;fontFamily=Microsoft YaHei;labelBackgroundColor=#EEF2FF;exitX=0.14;exitY=0;exitDx=0;exitDy=0;entryX=0.913;entryY=1;entryDx=0;entryDy=0;" edge="1" parent="1" source="g_clarify" target="g_sub_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_g_giveup" value="放弃 / 上限" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#64748B;strokeWidth=1.3;endArrow=classic;fontSize=9.5;fontColor=#475569;fontFamily=Microsoft YaHei;labelBackgroundColor=#EEF2FF;" edge="1" parent="1" source="g_clarify" target="g_fallback">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_g_out" value="流式完成" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#059669;strokeWidth=1.6;endArrow=classic;fontSize=10;fontColor=#047857;fontFamily=Microsoft YaHei;labelBackgroundColor=#EEF2FF;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="g_gen_box" target="g_output">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 2 -> Layer 3 干净垂直连线 -->
+        <mxCell id="e_23_main" value="鉴权通过且非急症 · 注入健康档案与长报告关键片段" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#4F46E5;strokeWidth=1.8;endArrow=classic;fontSize=10.5;fontColor=#4338CA;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.5;exitY=1;exitDx=0;exitDy=0;entryX=0.5;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l2_box" target="l3_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+
+        <!-- ==================== LAYER 4: 数据存储、本地模型与外部生态 (y=814..960) ==================== -->
+        <mxCell id="l4_box" value="" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F8FAFC;strokeColor=#CBD5E1;strokeWidth=1.5;" vertex="1" parent="1">
+          <mxGeometry x="40" y="814" width="1400" height="146" as="geometry" />
+        </mxCell>
+        <mxCell id="l4_tag" value="&lt;b&gt;④ 数据存储、本地离线模型底座与外部生态&lt;/b&gt;" style="rounded=1;arcSize=50;whiteSpace=wrap;html=1;fillColor=#334155;strokeColor=none;fontColor=#FFFFFF;fontSize=12;fontFamily=Microsoft YaHei;spacingLeft=10;spacingRight=10;" vertex="1" parent="1">
+          <mxGeometry x="58" y="824" width="320" height="26" as="geometry" />
+        </mxCell>
+        <mxCell id="l4_meta" value="Docker Compose 一键编排 · Alembic 零漂移迁移 · HuggingFace 强制离线快照加载" style="text;html=1;strokeColor=none;fillColor=none;align=right;verticalAlign=middle;fontSize=11;fontColor=#475569;fontFamily=Microsoft YaHei;" vertex="1" parent="1">
+          <mxGeometry x="880" y="826" width="540" height="22" as="geometry" />
+        </mxCell>
+
+        <mxCell id="l4_c1" value="&lt;b style=&quot;font-size:13px;color:#0369A1;&quot;&gt;Milvus 2.5 混合向量库&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;605,268 条清洗后医学问答语料&lt;br/&gt;服务端 BM25 Function + 1024 维 IP 向量&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#38BDF8;strokeWidth=1.5;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="60" y="862" width="322" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="l4_c2" value="&lt;b style=&quot;font-size:13px;color:#1D4ED8;&quot;&gt;MySQL 8.0 + Alembic&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;用户 / 会话 / 消息 meta / 反馈 / 上传元数据&lt;br/&gt;科室排班 / 预约 / AI 热配置 / 运行观测&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#60A5FA;strokeWidth=1.5;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="406" y="862" width="322" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="l4_c3" value="&lt;b style=&quot;font-size:13px;color:#6D28D9;&quot;&gt;SQLite Store &amp; 本地离线模型&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;澄清 Checkpointer · 健康档案 · 指标趋势 · 个人覆盖&lt;br/&gt;离线加载 BGE-Large-ZH + BGE-Reranker-v2-m3&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#A78BFA;strokeWidth=1.5;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="752" y="862" width="322" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="l4_c4" value="&lt;b style=&quot;font-size:13px;color:#047857;&quot;&gt;外部多模态大模型与地图生态&lt;/b&gt;&lt;br/&gt;&lt;span style=&quot;font-size:11px;color:#475569;&quot;&gt;8+ OpenAI 兼容厂商（Chat / Qwen3-VL / SenseVoice）&lt;br/&gt;高德地图 &amp; 百度地图（附近三甲医院 / 急诊导航）&lt;/span&gt;" style="rounded=1;arcSize=14;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#34D399;strokeWidth=1.5;shadow=1;fontFamily=Microsoft YaHei;spacing=6;" vertex="1" parent="1">
+          <mxGeometry x="1098" y="862" width="322" height="80" as="geometry" />
+        </mxCell>
+
+        <!-- Layer 3 <-> Layer 4 干净边界间连线（不穿过任何标题标签） -->
+        <mxCell id="e_34_1" value="混合检索" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#0284C7;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#0369A1;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.129;exitY=1;exitDx=0;exitDy=0;entryX=0.129;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l3_box" target="l4_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_34_2" value="业务持久化" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#2563EB;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#1D4ED8;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.376;exitY=1;exitDx=0;exitDy=0;entryX=0.376;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l3_box" target="l4_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_34_3" value="断点 / 档案 / 精排模型" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#7C3AED;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#6D28D9;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.624;exitY=1;exitDx=0;exitDy=0;entryX=0.624;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l3_box" target="l4_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="e_34_4" value="LLM / Vision / ASR" style="edgeStyle=orthogonalEdgeStyle;html=1;strokeColor=#059669;strokeWidth=1.6;endArrow=classic;startArrow=classic;fontSize=10.5;fontColor=#047857;fontFamily=Microsoft YaHei;labelBackgroundColor=#FFFFFF;exitX=0.871;exitY=1;exitDx=0;exitDy=0;entryX=0.871;entryY=0;entryDx=0;entryDy=0;" edge="1" parent="1" source="l3_box" target="l4_box">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

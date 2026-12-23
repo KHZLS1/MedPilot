@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import CopyButton from './CopyButton'
 import Icon from './Icon'
-import type { Source, TraceStep } from '../api/chat'
+import type { NodeTiming, Source, TraceStep } from '../api/chat'
 
 /** 证据栏要显示的那一轮的全部材料，由 Chat 从当前选中的助手消息里提取 */
 export interface EvidencePayload {
@@ -12,13 +12,17 @@ export interface EvidencePayload {
   sources: Source[]
   rewrite?: string
   trace?: TraceStep[]
+  /** 本轮各节点的墙钟耗时（阶段六 Step 0）。后端不落库，刷新后为空 */
+  timings?: NodeTiming[]
   /** 这一轮还在流式生成：来源块先不渲染，免得闪一个"0 条"出来 */
   streaming: boolean
   /** 证据不足（澄清/兜底）：来源块换成解释文案，而不是一片空白 */
   noEvidence: boolean
+  /** 无引用来源时的具体原因，用于展示准确的空态说明 */
+  emptyKind?: 'clarify' | 'emergency' | 'chat' | 'insufficient'
 }
 
-export type EvidenceBlockKey = 'rewrite' | 'trace' | 'sources'
+export type EvidenceBlockKey = 'rewrite' | 'trace' | 'timings' | 'sources'
 
 /**
  * 决策类节点：混合检索/精排/忠实性校验/证据不足兜底。
@@ -46,6 +50,40 @@ function formatTrace(steps: TraceStep[]): string {
 }
 
 /**
+ * 节点名 → 中文标签。后端节点名是英文（rewrite / ground_check …），
+ * 直接铺给用户读不直观；认不出的名字原样显示，不隐藏。
+ */
+const NODE_LABELS: Record<string, string> = {
+  intent: '意图分流',
+  rewrite: '查询改写',
+  route: '来源路由',
+  retrieve: '混合检索',
+  rerank: '精排',
+  recall: '长期记忆读取',
+  tool: '医学计算',
+  grade: '证据分级',
+  generate: '回答生成',
+  ground_check: '忠实性校验',
+  remember: '记忆写入',
+  insufficient: '证据不足兜底',
+  chat: '闲聊应答',
+  human_review: '人工澄清',
+}
+
+/** 毫秒 → 人读的秒（`1234` → `1.23s`）。**不显示裸毫秒**：面板是给人看的。 */
+function formatMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  return `${(ms / 1000).toFixed(2)}s`
+}
+
+/** 「节点耗时」块的复制文本：贴进反馈/工单时直接可读。 */
+function formatTimings(timings: NodeTiming[]): string {
+  return timings
+    .map((t) => `${NODE_LABELS[t.node] || t.node}：${formatMs(t.ms)}`)
+    .join('\n')
+}
+
+/**
  * 来源卡片「复制出处」的文本。
  *
  * 只带出处的三要素（编号 / 标题 / 科室）+ 文件路径，**不带正文片段**：
@@ -54,6 +92,13 @@ function formatTrace(steps: TraceStep[]): string {
  */
 function formatSourceCitation(s: Source): string {
   return `[${s.index}] ${s.title}（${s.department || '未知科室'}）\n来源：${s.source}`
+}
+
+/** 仅展示文件名（完整路径放 title 悬浮查看），避免冗长路径挤占卡片宽度。 */
+function shortSourceName(source: string): string {
+  if (!source) return ''
+  const parts = source.split(/[\\/]/)
+  return parts[parts.length - 1] || source
 }
 
 export default function EvidencePanel({
@@ -170,14 +215,84 @@ export default function EvidencePanel({
               </section>
             )}
 
+            {payload.timings && payload.timings.length > 0 && (
+              <section className="block">
+                <button
+                  className="block-head"
+                  type="button"
+                  aria-expanded={openBlocks.timings}
+                  onClick={() => onToggleBlock('timings')}
+                >
+                  <Icon name="pulse" size="sm" />
+                  节点耗时
+                  <Icon name="chev" size="sm" className="chev" />
+                </button>
+                <div className="block-body">
+                  <ul className="trace">
+                    {payload.timings.map((t, i) => (
+                      <li key={i}>
+                        <span className="trace-step">{NODE_LABELS[t.node] || t.node}</span>
+                        <span className="trace-detail">{formatMs(t.ms)}</span>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="block-actions">
+                    <CopyButton
+                      text={formatTimings(payload.timings)}
+                      label="复制耗时"
+                      className="copy-mini"
+                    />
+                  </div>
+                </div>
+              </section>
+            )}
+
             {payload.streaming && sources.length === 0 ? null : payload.noEvidence ? (
-              <div className="ev-empty">
-                <strong>本轮未检索到可用证据</strong>
-                系统判定证据不足，已中断生成并向你追问。补充信息后会重新检索，
-                来源会出现在这里。
+              <div
+                className={`ev-empty${
+                  payload.emptyKind === 'emergency'
+                    ? ' is-danger'
+                    : payload.emptyKind === 'clarify' || payload.emptyKind === 'insufficient'
+                      ? ' is-warn'
+                      : ''
+                }`}
+              >
+                {payload.emptyKind === 'clarify' ? (
+                  <>
+                    <strong>
+                      <Icon name="search" size="sm" />
+                      本轮未检索到可用证据
+                    </strong>
+                    系统判定证据不足，已中断生成并向你追问。补充信息后会重新检索，来源会出现在这里。
+                  </>
+                ) : payload.emptyKind === 'emergency' ? (
+                  <>
+                    <strong>
+                      <Icon name="alert" size="sm" />
+                      急症安全网直接响应
+                    </strong>
+                    命中急危重症规则，已跳过知识库检索并立即给出急救指引，请优先联系 120 或前往急诊。
+                  </>
+                ) : payload.emptyKind === 'chat' ? (
+                  <>
+                    <strong>
+                      <Icon name="chat" size="sm" />
+                      对话式回应（未触发检索）
+                    </strong>
+                    本轮属于寒暄或确认语，系统已跳过资料检索，因此没有引用来源。
+                  </>
+                ) : (
+                  <>
+                    <strong>
+                      <Icon name="info" size="sm" />
+                      本轮无可用参考资料
+                    </strong>
+                    知识库中未检索到与当前问题直接匹配的内容，系统已按兜底规则作答。
+                  </>
+                )}
               </div>
             ) : (
-              <section className="block">
+              <section className="block block-sources">
                 <button
                   className="block-head"
                   type="button"
@@ -211,31 +326,31 @@ export default function EvidencePanel({
                             <span className="dept-tag">{s.department || '未知科室'}</span>
                           </div>
                           <p className="ev-snippet">{s.snippet}</p>
-                          {s.full_text && (
-                            <>
-                              <button
-                                className={`mini${isOpen ? ' is-ok' : ''}`}
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  setOpenFull((prev) => ({ ...prev, [s.index]: !prev[s.index] }))
-                                }}
-                              >
-                                <Icon name="file" size="sm" />
-                                {isOpen ? '收起原文' : '查看完整原文'}
-                              </button>
-                              {isOpen && <div className="ev-full">{s.full_text}</div>}
-                            </>
-                          )}
+                          {s.full_text && isOpen && <div className="ev-full">{s.full_text}</div>}
                           <div className="ev-foot">
                             <span className="ev-path" title={s.source}>
-                              {s.source}
+                              {shortSourceName(s.source)}
                             </span>
-                            <CopyButton
-                              text={formatSourceCitation(s)}
-                              label="复制出处"
-                              className="copy-mini"
-                            />
+                            <div className="ev-foot-actions">
+                              {s.full_text && (
+                                <button
+                                  className={`mini${isOpen ? ' is-ok' : ''}`}
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    setOpenFull((prev) => ({ ...prev, [s.index]: !prev[s.index] }))
+                                  }}
+                                >
+                                  <Icon name="file" size="sm" />
+                                  {isOpen ? '收起原文' : '原文'}
+                                </button>
+                              )}
+                              <CopyButton
+                                text={formatSourceCitation(s)}
+                                label="复制出处"
+                                className="copy-mini"
+                              />
+                            </div>
                           </div>
                         </article>
                       )

@@ -7,6 +7,7 @@ Reranker 与向量检索的区别：
 推荐流程：向量检索召回 Top-20 → Reranker 精排 → 取 Top-5
 """
 import logging
+import threading
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from FlagEmbedding import FlagReranker
 from .config import settings
 
 logger = logging.getLogger(__name__)
+_rerank_lock = threading.Lock()
 
 
 @lru_cache(maxsize=1)
@@ -73,6 +75,8 @@ def rerank_documents(
     # 1. 元数据过滤
     if department_filter:
         docs = [d for d in docs if d.metadata.get("department") == department_filter]
+    if not docs:
+        return []
 
     # 2. 去重（按 page_content 前 100 字符判重）
     seen = set()
@@ -83,11 +87,14 @@ def rerank_documents(
             seen.add(key)
             unique_docs.append(d)
     docs = unique_docs
+    if not docs:
+        return []
 
-    # 3. Reranker 精排
+    # 3. Reranker 精排（串行化推理，防止多线程并发共用 HuggingFace Rust tokenizer / CUDA 显存冲突）
     reranker = get_reranker()
     pairs = [[query, d.page_content] for d in docs]
-    scores = reranker.compute_score(pairs, normalize=True)
+    with _rerank_lock:
+        scores = reranker.compute_score(pairs, normalize=True)
 
     # 单条结果时 compute_score 返回 float，统一为 list
     if isinstance(scores, (int, float)):

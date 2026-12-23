@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -44,11 +45,10 @@ class Settings(BaseSettings):
     rewrite_cache_path: str = "data/cache/rewrite_cache.json"
     # 缓存条目上限，超出按插入顺序淘汰最旧的（防文件无限膨胀）
     rewrite_cache_max_entries: int = 5000
-    # ---- 长对话历史摘要（T61）----
-    # 历史超出窗口（format_history 的 max_turns）时，把更早的用户发言压成一行要点，
-    # 避免"第 1 轮说的病情到第 12 轮已不在上下文里"。纯确定性、零 LLM 调用。
-    # 关掉 = 退回"只取最近 N 条"。注意它只在真的截断时才有影响，
-    # 因此对短对话的评估口径（含全部对抗集样本）没有任何改变。
+    # ---- 对话历史（估算 token 预算）----
+    history_token_budget_enabled: bool = True
+    history_recent_tokens: int = Field(default=1500, ge=64)
+    history_archive_tokens: int = Field(default=500, ge=32)
     history_summary_enabled: bool = True
     # ---- 冻结改写集（A/B 可比的强约束）----
     # 把某次运行冻结下来的改写结果当**只读输入**加载：跳过指纹校验、命中即逐字复用。
@@ -159,6 +159,45 @@ class Settings(BaseSettings):
     # × max_attempts 的墙钟 —— 要压预算就同时降这两个值。
     llm_timeout_sec: float = 180.0
 
+    # ---- 辅助调用（判断 / 抽取类）的独立预算（阶段六 P1）----
+    # 为什么必须独立于 llm_timeout_sec：改写 / 来源路由 / ④分级 / ⑤工具判定 /
+    # ⑦记忆抽取 / L2核查 **六条全部是 fail-open 的**（失败只是"少做一层"，
+    # 见各处的 _degrade_* 与 parse_* 的兜底），却和生成共用 180s 超时与
+    # max_retries=1 ⇒ 单节点最坏墙钟 = 180 × 2 × node_retry_max_attempts(3)
+    # = 1080s。provider 尾延迟实测 1.4s / 33.6s / 254.1s（同题三次），
+    # 一次抽风就让用户盯几分钟转圈 —— 这是 ④⑤⑦ 一直不敢默认开的真正原因。
+    # 给它们一个"只等一小会儿"的预算，超时即走降级。
+    #
+    # 生成链（rag_chain 的三条）**不适用**本预算，必须继续用 llm_timeout_sec：
+    # 它们是流式的，长超时是刻意的。
+    llm_aux_timeout_sec: float = 15.0
+    # 客户端层不重试：重试交给节点层（下面 node_retry_aux_max_attempts），
+    # 否则两层相乘会把最坏墙钟放大回去。
+    llm_aux_max_retries: int = 0
+    # 辅助调用只吐几十字 JSON / 分类标签；兼容推理模型（reasoning_content 计入 max_tokens），
+    # 留足 1024 上限避免思考过程把正文预算耗光导致空输出
+    llm_aux_max_tokens: int = 1024
+    # 辅助节点的最多尝试次数（含首次）。低于 node_retry_max_attempts，
+    # 因为它们的失败已经由降级兜住，"再试一次"的边际价值远低于等待成本。
+    node_retry_aux_max_attempts: int = 2
+    # ⑦ 记忆抽取单独用更短的预算：它在 `ground_check → remember → END` 上，
+    # 而 `_astream_run` 是**整图跑完**才推 sources 与 message_id ——
+    # 用户已经看到完整回答，却还要等它跑完才拿到 👍/👎 按钮。
+    llm_memory_timeout_sec: float = 5.0
+
+    # ---- 辅助调用模型（阶段六 P2）----
+    # 判断 / 抽取类任务换更小更稳的模型（SiliconFlow 上的小模型，或本地
+    # vLLM/Ollama）。留空 = 回退主配置，行为与 P1 完全一致。
+    # ⚠️ 三条纪律，改之前先读：
+    #   1. 生成链**绝不能**换（医学回答质量与安全话术依赖主模型）；
+    #   2. 改写换模型 = 换检索口径，必须先改 _prompt_fingerprint 把 aux 模型
+    #      纳入素材，否则缓存不作废、两个模型的改写结果会混在同一张表里，
+    #      A/B 结论失真且**没有任何报错**（见 query_rewriter._prompt_fingerprint）；
+    #   3. 指纹一变，data/frozen/rewrite_frozen.json 必须重建。
+    llm_aux_model: str = ""
+    llm_aux_base_url: str = ""
+    llm_aux_api_key: str = ""
+
     # SSE 流的**空闲**看门狗（秒）：多久没往客户端推下一条事件就收尾。
     # <=0 = 不设。为什么需要它：`llm_timeout_sec` 对流式响应**不是墙钟上限** ——
     # httpx 的 read 超时会被持续吐字/心跳不断重置，实测「好痛」这种 4 字问题
@@ -208,14 +247,51 @@ class Settings(BaseSettings):
 
     # tune 输出最优权重的落盘路径（后端自动叠加到默认值）
     tuned_weights_path: str = "data/tuned_weights.json"
-    
+
+    # ---- 用户鉴权（阶段五 / T57）----
+    # JWT 签名密钥。**刻意没有可用默认值**：留空时 app.auth.assert_auth_configured()
+    # 会在导入 app.main 时直接抛 RuntimeError —— 服务起不来，而不是"悄悄放行所有人"。
+    # 为什么不用 "change-me" 这类默认值：pydantic-settings 的默认值在部署时最容易被
+    # 忘记覆盖，那等于没鉴权，且不会有任何报错提示。
+    # 生成：python -c "import secrets; print(secrets.token_urlsafe(48))"
+    auth_jwt_secret: str = ""
+    # access token 有效期（分钟）。demo 场景给 7 天，不做 refresh token（见实施计划 §5）
+    auth_token_expire_minutes: int = 60 * 24 * 7
+    # 静态管理令牌（Batch 0）：给「无人值守大屏 / 运维脚本」这类不方便走登录流程的
+    # 机器入口用，与 admin JWT 二选一即可访问管理类接口。
+    # 留空 = 关闭该入口（管理接口此时只认 admin JWT）。
+    auth_admin_token: str = ""
+
+    # ---- 急症安全网（阶段七）----
+    # 命中高危主诉（胸痛/意识障碍/大出血等）时**不经过 LLM**，直接给出 120/急诊指令。
+    # 规则是「宁可多报」：慢一步的代价远大于一次误报。关掉 = 退回纯 LLM 判断。
+    emergency_gate_enabled: bool = True
+
+    # ---- 智能分诊 / 预约挂号（阶段七）----
+    triage_enabled: bool = True
+    # LLM 给出的科室置信度低于此值时，回退到规则科室并提示"仅供参考"
+    triage_confidence_threshold: float = 0.55
+
+    # ---- AI 热配置（阶段七）----
+    # ai_settings 的进程内 TTL 缓存（秒）。读库失败一律回退默认值，不影响问答。
+    ai_config_cache_ttl_sec: float = 5.0
+
+    # ---- Agent 运行观测（阶段七）----
+    # 每次问答/分诊写一行 agent_runs。失败只丢观测，不影响业务。
+    agent_run_logging_enabled: bool = True
+
+    # ---- 接口限流（防止恶意刷爆大模型额度，<=0 表示关闭）----
+    api_rate_limit_per_min: int = 40
+
     # 服务
     backend_host: str = "0.0.0.0"
     backend_port: int = 8000
     frontend_url: str = "http://localhost:5173"
 
     model_config = SettingsConfigDict(
-        env_file=".env", env_file_encoding="utf-8", extra="ignore"
+        env_file=str(Path(__file__).resolve().parent.parent / ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
     )
 
     @property

@@ -112,7 +112,8 @@
 """
 import asyncio
 import json
-from functools import lru_cache, partial
+import time
+from functools import lru_cache, partial, wraps
 from typing import TypedDict, Annotated
 
 from langgraph.errors import NodeError
@@ -121,6 +122,7 @@ from langgraph.types import Command, RetryPolicy
 
 from .config import settings
 from .query_rewriter import rewrite_for_retrieval, format_history
+from .history_context import render_message
 from .vectorstore import get_retriever
 from .reranker import rerank_documents
 from .agents.source_router import route_knowledge_source, filter_by_source, RoutingResult
@@ -131,7 +133,18 @@ DEFAULT_RECALL_K = 20
 
 
 def thread_config(conversation_id: int) -> dict:
-    """conversation_id → LangGraph thread 配置。同一会话多轮共用一个 thread。"""
+    """conversation_id → LangGraph thread 配置。同一会话多轮共用一个 thread。
+
+    ⚠️ **thread_id 刻意不带用户前缀**（`conv-{id}` 而非 `u{uid}-conv-{id}`），
+    这不是漏了 T57 的加固，是算过账的决定 —— 别"顺手"改：
+
+      · 收益为零：`/api/chat`（main.py）已在唯一入口处按 `Conversation.user_id`
+        校验归属，能走到这里的 thread 必然属于本人。
+      · 代价是全量失效：改前缀等于换 key，**所有存量 checkpoint（含挂起的
+        interrupt 快照）全部读不到**。而 `checkpointer.delete_thread` 刻意复用
+        本函数以保证"删除"与"读写"口径只有一份（见 checkpointer.py），
+        改这里会同时改掉删除口径。
+    """
     return {"configurable": {"thread_id": f"conv-{conversation_id}"}}
 
 
@@ -172,6 +185,14 @@ class GraphState(TypedDict, total=False):
     # ---- 输入 ----
     question: str
     history: list[dict]
+    # 当前用户 id（T57）。只为长期记忆分桶用，不参与检索与生成。
+    # ⚠️ 走 state 而不是给节点加 `config` 参数：节点签名是 `(state)`，拿不到
+    # `config["configurable"]`；加 `config` 要动 13 个节点、还会撞上 `_node_opts`
+    # 的 retry/degrade 包装。副作用是它会随 state 被 checkpointer 写进 sqlite ——
+    # 无害（同一 thread 本就只属于一个用户）。
+    user_id: str
+    patient_profile: str                 # 患者结构化健康档案（年龄/性别/身高体重/临床病史）
+    attachment_context: str              # 本轮上传的医疗报告/检查图片解析文本（按轮覆盖）
     # ---- 各步中间态（B1 前端展示用）----
     # 归约器是 _merge_trace 而非 operator.add：多了"重置"能力，见 _TraceReset
     trace: Annotated[list[dict], _merge_trace]   # 累积的步骤记录（多节点写入时自动追加）
@@ -215,6 +236,18 @@ class GraphState(TypedDict, total=False):
     # ⚠️ 两者都必须按轮重置，理由同 tool_result。
     long_term_memory: str
     memory_written: list
+    # ---- 每节点墙钟耗时（阶段六 Step 0）----
+    # [{"node": "rerank", "ms": 412}, ...]，按轮累积（归约器复用 _merge_trace 的
+    # 哨兵重置语义）。**只用于观测**：`_astream_run` 在 sources 之前推一条
+    # `timings` 事件，前端「检索过程」面板显示每步耗时。
+    #
+    # ⚠️ 刻意**不塞进 trace 的每个 step 里**：step 是"这一步做了什么"的语义，
+    # 耗时是"花了多久"的度量。混在一起会让 eval_dialogue 的 trace 断言变脆
+    # （断言步骤序列时还得带上一个每次都不同的 ms）。
+    # ⚠️ 与 trace 完全同款：`RetrievalInput` 不含本字段（否则父图在进子图之前
+    # 记的耗时会被重复追加），`RetrievalOutput` 含本字段（否则检索子图内部四个
+    # 节点的耗时全部丢失 —— 而 rewrite/retrieve/rerank 恰恰是最需要看耗时的）。
+    node_timings: Annotated[list[dict], _merge_trace]
 
 
 class RetrievalInput(TypedDict, total=False):
@@ -237,6 +270,7 @@ class RetrievalInput(TypedDict, total=False):
     history: list[dict]
     focus_entity: str
     enhanced_query: str
+    attachment_context: str
 
 
 class RetrievalOutput(TypedDict, total=False):
@@ -262,11 +296,58 @@ class RetrievalOutput(TypedDict, total=False):
     dialogue_act: str
     focus_entity: str
     trace: list
+    # 阶段六 Step 0：子图内部四个节点（rewrite/route/retrieve/rerank）的耗时。
+    # ⚠️ 必须在这里，否则父图拿不到子图的耗时；但**不能**在 RetrievalInput 里，
+    # 否则重复追加 —— 与 `trace` 是同一条纪律，两处必须一起看。
+    node_timings: list
 
 
 def _make_step(name: str, detail: dict) -> dict:
     """生成一条 trace 记录，供前端时间线渲染"""
     return {"step": name, **detail}
+
+
+def _timed(name: str, fn):
+    """给节点套一层墙钟计时（阶段六 Step 0）。
+
+    为什么用包装器而不是去改 13 个节点：计时的关注点是"这个节点花了多久"，
+    与节点的业务语义无关；散在每个节点里既会污染业务代码，也会在新增节点时被漏掉。
+    包装在 `add_node` 处，新增节点照抄一行即可。
+
+    ⚠️ **计时绝不能影响本轮问答**：所以除了"记一笔耗时"，本包装器不改动、不拦截、
+    不吞掉 `fn` 的任何行为 —— 异常原样抛出（`human_review` 的 `interrupt()` 靠这个
+    正常向上传播，降级 handler 才接得住）。计时本身出错也只 `pass`。
+
+    ⚠️ 返回的耗时走 `node_timings` 通道（归约器是 `_merge_trace`），**不塞进 trace**。
+    """
+    @wraps(fn)
+    def wrapped(state):
+        t0 = time.perf_counter()
+        out = fn(state)
+        try:
+            entry = {"node": name, "ms": round((time.perf_counter() - t0) * 1000)}
+            if isinstance(out, Command):
+                # Command 是 dataclass，update 是普通 dict ⇒ 原地追加即可。
+                # 千万不要重建 Command：`goto` / `graph` / `resume` 等字段会丢，
+                # 续跑语义随之改变（现在没有节点返回 Command，但降级 handler 会，
+                # 以后若把某个节点改成返回 Command，这里必须仍然是安全的）。
+                if isinstance(out.update, dict):
+                    out.update.setdefault("node_timings", []).append(entry)
+            elif isinstance(out, dict):
+                cur = out.get("node_timings")
+                if cur == TRACE_RESET:
+                    # 入口节点（node_classify_intent）发的是**重置哨兵**：让它赢。
+                    # 本轮计时从下一个节点开始 —— 入口是纯规则、耗时无观测价值，
+                    # 而"把上一轮的耗时留在面板里"是会误导人的。
+                    pass
+                elif isinstance(cur, list):
+                    cur.append(entry)
+                else:
+                    out["node_timings"] = [entry]
+        except Exception:
+            pass
+        return out
+    return wrapped
 
 
 # 急症关键词：命悬一线的问题不允许被「请补充信息」卡住，直接走 insufficient
@@ -331,35 +412,43 @@ def _intent_step(state: GraphState) -> dict:
 #               已经吐出的 token 一并推给前端，重试再吐一遍 ⇒ 用户看到两段拼接
 #               的残句。实测确认：异常发生在首个 token 之前时安全，吐了一半再
 #               失败就拼接。故只挂超时 + error_handler。
-#   llm_plain   非流式 LLM 节点（rewrite / ground_check / grade）
-#               不产出面向用户的 token，重试对外不可见 ⇒ 可以重试。
-#   tool        确定性 / IO 节点（route / retrieve / rerank）
+#   llm_aux     **辅助判断/抽取**类 LLM 节点（rewrite / route / grade / tool /
+#               ground_check / remember）
+#               不产出面向用户的 token，重试对外不可见 ⇒ 可以重试；但**尝试次数
+#               低于 tool 类**（node_retry_aux_max_attempts）。阶段六 P1 的依据：
+#               这些调用全部 fail-open（失败只是"少做一层"，见各处 _degrade_*），
+#               而它们的客户端超时是 15s 而非生成的 180s ⇒ 多试一次要等 15s，
+#               边际价值远低于等待成本。改这一档就等于改"④⑤⑦ 敢不敢默认开"。
+#   tool        确定性 / IO 节点（retrieve / rerank / recall）
 #               同上可重试；Milvus 与 reranker 的瞬时失败重试一次通常就好了。
+#
+# ⚠️ `route` 与 `tool` **都调 LLM**（source_router / medical_tools 里的判定），
+# 曾经被误标成 tool 类，于是拿到了和 retrieve 一样的重试次数。阶段六 P1 已纠正。
 #
 # ⚠️ `intent` / `human_review` **刻意不在表里**：前者是纯规则、重试没有意义；
 # 后者是 interrupt 节点，重试会让"暂停"的语义变得无法解释。
 #
 # ⚠️ 降级 handler 按**节点名**分派（见 _DEGRADE_HANDLERS），不按这里的类别：
-# 同一个 llm_plain 里 rewrite / grade / ground_check 的降级目标各不相同。
+# 同一个 llm_aux 里 rewrite / grade / ground_check 的降级目标各不相同。
 # 另外 error_handler 的返回值有讲究 —— 它被调度成 PUSH 任务、**不触发失败节点的
 # 出边**，需要续跑就得返回 `Command(goto=...)`（实测见 _degrade_rewrite 的注释）。
 _KIND_LLM_STREAM = "llm_stream"
-_KIND_LLM_PLAIN = "llm_plain"
+_KIND_LLM_AUX = "llm_aux"
 _KIND_TOOL = "tool"
 
 _NODE_KINDS: dict[str, str] = {
-    "rewrite": _KIND_LLM_PLAIN,
-    "route": _KIND_TOOL,
+    "rewrite": _KIND_LLM_AUX,
+    "route": _KIND_LLM_AUX,
     "retrieve": _KIND_TOOL,
     "rerank": _KIND_TOOL,
-    "tool": _KIND_TOOL,
+    "tool": _KIND_LLM_AUX,
     "recall": _KIND_TOOL,
-    "grade": _KIND_LLM_PLAIN,
+    "grade": _KIND_LLM_AUX,
     "generate": _KIND_LLM_STREAM,
     "chat": _KIND_LLM_STREAM,
     "insufficient": _KIND_LLM_STREAM,
-    "ground_check": _KIND_LLM_PLAIN,
-    "remember": _KIND_LLM_PLAIN,
+    "ground_check": _KIND_LLM_AUX,
+    "remember": _KIND_LLM_AUX,
 }
 
 # 降级文案由**代码确定性给出**，不让 LLM 写 —— 与 DISCLAIMER / GROUNDING_HEDGE
@@ -379,11 +468,22 @@ DEGRADED_INSUFFICIENT_ANSWER = (
 
 
 def _retry_policy_for(kind: str) -> RetryPolicy | None:
-    """按节点类别给出重试策略。流式 LLM 节点恒为 None（见上方实测说明）。"""
+    """按节点类别给出重试策略。流式 LLM 节点恒为 None（见上方实测说明）。
+
+    辅助节点用更少的尝试次数：它们的客户端超时是 `llm_aux_timeout_sec`(15s)，
+    而失败已经由降级兜住，所以"再试一次"换来的是 15s 等待而不是可用性。
+    节点级最坏墙钟 = llm_aux_timeout_sec × (llm_aux_max_retries+1)
+                    × node_retry_aux_max_attempts = 15 × 1 × 2 = 30s。
+    （P1 之前是 180 × 2 × 3 = 1080s。）
+    """
     if not settings.node_retry_enabled or kind == _KIND_LLM_STREAM:
         return None
+    attempts = (
+        settings.node_retry_aux_max_attempts if kind == _KIND_LLM_AUX
+        else settings.node_retry_max_attempts
+    )
     return RetryPolicy(
-        max_attempts=settings.node_retry_max_attempts,
+        max_attempts=attempts,
         initial_interval=settings.node_retry_initial_interval,
         backoff_factor=settings.node_retry_backoff_factor,
         max_interval=settings.node_retry_max_interval,
@@ -544,18 +644,45 @@ def _degrade_ground_check(state: GraphState, error: NodeError) -> dict:
     return {"trace": [_degrade_step(error, "跳过忠实性校验")]}
 
 
-# 按**节点名**分派，不是按类别：同一个类别（llm_plain）里 rewrite / grade /
-# ground_check 的降级目标各不相同，按类别分派只能三选一，必错两个。
+def _degrade_memory_recall(state: GraphState, error: NodeError) -> Command:
+    """长期记忆读取失败 → 跳过注入，继续走 tool。"""
+    print(f"[节点降级] recall 失败: {type(error.error).__name__}: {error.error}")
+    return Command(goto="tool", update={
+        "long_term_memory": "",
+        "trace": [_degrade_step(error, "跳过长期记忆读取，继续流程")],
+    })
+
+
+def _degrade_tool(state: GraphState, error: NodeError) -> Command:
+    """医学计算工具失败 → 跳过计算，继续走 grade。"""
+    print(f"[节点降级] tool 失败: {type(error.error).__name__}: {error.error}")
+    return Command(goto="grade", update={
+        "tool_result": {},
+        "trace": [_degrade_step(error, "跳过医学计算，继续流程")],
+    })
+
+
+def _degrade_remember(state: GraphState, error: NodeError) -> dict:
+    """长期记忆写入失败 → 跳过写入，直接收尾（不影响已生成的回答）。"""
+    print(f"[节点降级] remember 失败: {type(error.error).__name__}: {error.error}")
+    return {"trace": [_degrade_step(error, "跳过长期记忆写入")]}
+
+
+# 按**节点名**分派，不是按类别：同一个类别（llm_aux）里 rewrite / grade /
+# ground_check / tool / remember 的降级目标各不相同。
 _DEGRADE_HANDLERS = {
     "rewrite": _degrade_rewrite,
     "route": _degrade_route,
     "retrieve": _degrade_recall,
     "rerank": _degrade_recall,
+    "recall": _degrade_memory_recall,
+    "tool": _degrade_tool,
     "grade": _degrade_grade,
     "generate": _degrade_llm_stream,
     "chat": _degrade_llm_stream,
     "insufficient": _degrade_llm_stream,
     "ground_check": _degrade_ground_check,
+    "remember": _degrade_remember,
 }
 
 
@@ -593,24 +720,37 @@ def node_classify_intent(state: GraphState) -> GraphState:
     后状态跨轮保留，不清空就会滚雪球（详见 _TraceReset）。resume 路径从
     human_review 重入、不经过这里，上一轮的步骤得以保留。
 
-    ⚠️ 它同时负责重置**其它跨轮状态**（④⑧⑤ 引入的 grade / answer_degraded / tool_result）。
-    这三个都必须按轮清零，理由各不同但后果一样 —— 上一轮的值活到下一轮：
+    ⚠️ 它同时负责重置**其它跨轮状态**（④⑧⑤ 引入的 grade / answer_degraded / tool_result，
+    以及阶段六 Step 0 的 node_timings）。这些都必须按轮清零，理由各不同但后果一样
+    —— 上一轮的值活到下一轮：
       · `grade` 残留 ⇒ 诊断面板会把上一轮的分级结论当成这一轮的；
       · `answer_degraded` 残留 ⇒ `_route_after_generate` 会跳过忠实性校验；
-      · `tool_result` 残留 ⇒ 这轮明明没算，路由却按"有工具结果"放行 generate，答非所问。
+      · `tool_result` 残留 ⇒ 这轮明明没算，路由却按"有工具结果"放行 generate，答非所问；
+      · `node_timings` 残留 ⇒ 面板里的耗时越滚越长，看不出这一轮到底慢在哪一步。
     这是"跨轮状态必须显式重置"的第四次踩点（前三次见 _merge_trace / focus_entity / ④）。
     **以后往 GraphState 加任何"本轮内有效"的字段，都要回到这里加一行。**
+
+    ⚠️ 但 `user_id`（T57）**刻意不在重置之列**，别顺手加进来：它不是"本轮内有效"，
+    而是**跨轮的身份**（同一 thread 恒属一人）。清掉它，第 2 轮起 `node_recall` /
+    `node_remember` 就会因为拿不到 user_id 而静默失效 —— 长期记忆变成"只有第一轮生效"，
+    且不报任何错。与 `focus_entity` 同类：都是跨轮字段，都靠 checkpointer 保留。
     """
     from .intent import is_conversational   # 延迟导入，避免 import 期耦合
 
     reset = {
         "trace": TRACE_RESET,
+        "node_timings": TRACE_RESET,
+        "dialogue_act": "",
+        "clarify_rounds": 0,
+        "review_outcome": "",
         "grade": {},
         "answer_degraded": False,
         "tool_result": {},
         "long_term_memory": "",
         "memory_written": [],
     }
+    if (state.get("attachment_context") or "").strip():
+        return {**reset, "intent": "medical"}
     if settings.intent_gate_enabled and is_conversational(state["question"]):
         return {**reset, "intent": "chat"}
     return {**reset, "intent": "medical"}
@@ -665,10 +805,20 @@ def node_rewrite(state: GraphState) -> GraphState:
 
     （原有一个"④ 重检索轮直通"的分支，随 ④ 回边一起删于 2026-09-28。）
     """
-    result = rewrite_for_retrieval(state["question"], state.get("history"))
+    attachment_ctx = (state.get("attachment_context") or "").strip()
+    rewrite_input = state["question"]
+    if attachment_ctx:
+        rewrite_input = f"{rewrite_input}\n\n[上传医疗报告/图片摘要]\n{attachment_ctx[:600]}"
+    result = rewrite_for_retrieval(rewrite_input, state.get("history"))
+    # 临时性 LLM/网络异常向上抛出，交给 LangGraph 节点级 RetryPolicy 与 _degrade_rewrite 接管；
+    # 避免"客户端关闭重试 + 内部吞异常"导致 0 重试且节点降级永远不触发。
+    if getattr(result, "transient", False):
+        raise RuntimeError(result.reason or "查询改写临时失败")
 
     # 总开关关掉 → 恒按最安全的 new_question 处理（行为退回本阶段之前）
     act = result.dialogue_act if settings.dialogue_act_enabled else "new_question"
+    if attachment_ctx and act in NON_RETRIEVAL_ACTS:
+        act = "new_question"
 
     # ---- 阶段三：焦点实体（跨轮显式状态）----
     # 只在医学类 act 上更新（策略表 focus=update），ack/chitchat 保持原值 ——
@@ -682,8 +832,10 @@ def node_rewrite(state: GraphState) -> GraphState:
     # 检索用哪个 query 由策略表定（dialogue_policy._RETRIEVE_POLICY["retrieve_with"]）。
     # dialogue_act_enabled=False 时不启用本闸：此时 act 是恒定值而非真实分类，
     # 不能据此断言"这题自足"，须保持本阶段之前的"改写一律生效"行为。
+    # 有上传医疗报告/图片时同样放行改写词：用户可能只说"帮我看看"，需用报告里的异常指标检索。
     gate = (
-        settings.rewrite_gate_on_act
+        not attachment_ctx
+        and settings.rewrite_gate_on_act
         and settings.dialogue_act_enabled
         and policy_for(act).get("retrieve_with") == "question"
     )
@@ -748,6 +900,8 @@ def node_route(state: GraphState) -> GraphState:
     按文件名二次收窄（会把其它上传文档的召回混进来）。
     """
     routing = route_knowledge_source(state["question"])
+    if getattr(routing, "transient", False):
+        raise RuntimeError(routing.reason or "来源路由临时失败")
     return {
         "routing": {
             "source": routing.source,
@@ -841,7 +995,12 @@ def node_rerank(state: GraphState) -> GraphState:
     }
 
 
-def _build_user_statement(history: list[dict] | None, memory: str = "") -> str:
+def _build_user_statement(
+    history: list[dict] | None,
+    memory: str = "",
+    patient_profile: str = "",
+    attachment_context: str = "",
+) -> str:
     """方案 D：把历史 user 发言拼成【用户情况】，但剔除确认/寒暄类。
 
     原实现把所有历史 user 消息一并拼入，于是"好的""嗯"也被当成主诉，
@@ -852,34 +1011,65 @@ def _build_user_statement(history: list[dict] | None, memory: str = "") -> str:
     它带一个显式标题 + "除非与本次提问直接相关，否则不要提及"的约束 ——
     【用户情况】一旦不为空，规则 2 那条"空则不得搬运症状"的前提就变了，
     必须让模型能区分"长期背景"与"本次主诉"，否则会把病史当成主诉反复展开。
+    同时支持注入用户主动填写的结构化健康档案（patient_profile）与本轮上传的
+    医疗报告/检查图片解析内容（attachment_context）。
     ⚠️ MEDICAL_PROMPT 本身**一个字没改**（规则 9/10 无条件生效那条纪律）。
     """
     from .intent import is_conversational   # 延迟导入，复用 B 的词表
 
-    users = [
-        (m.get("content") or "").strip()
-        for m in (history or [])
-        if m.get("role") == "user"
-    ]
-    complaints = [u for u in users if u and not is_conversational(u)]
-    body = "\n".join(complaints)[:800] or "（无）"
-    if not memory:
-        return body
-    return (f"{memory}\n"
-            f"（以上为长期背景，除非与本次提问直接相关，否则不要提及）\n"
-            f"{body}")
+    history = history or []
+    budgeted = bool(history and history[0].get("budgeted"))
+    complaints = []
+    for message in history:
+        if message.get("source_role", message.get("role")) != "user":
+            continue
+        content = (message.get("content") or "").strip()
+        if content and not is_conversational(content):
+            complaints.append(render_message(message) if budgeted else content)
+    body = "\n".join(complaints)
+    if not budgeted:
+        body = body[:800]
+    body = body or "（无）"
+
+    sections: list[str] = []
+    prof = (patient_profile or "").strip()
+    if prof:
+        sections.append(
+            f"【患者健康档案（用户主动填写的年龄/性别/病史）】\n{prof}\n"
+            f"（回答与用药/检查建议时请结合以上档案，注意规避过敏史与基础病禁忌）"
+        )
+    if memory:
+        sections.append(
+            f"{memory}\n"
+            f"（以上为长期背景，除非与本次提问直接相关，否则不要提及）"
+        )
+    sections.append(body)
+    att = (attachment_context or "").strip()
+    if att:
+        sections.append(f"【本轮上传的医疗报告/检查图片摘要】\n{att[:2400]}")
+    return "\n\n".join(sections) if len(sections) > 1 else sections[0]
 
 
 def node_generate(state: GraphState) -> GraphState:
     """基于 context 生成回答（非流式；流式见 astream_answer）"""
     from .rag_chain import get_generation_chain   # 延迟导入，避免循环依赖
 
+    ctx = state.get("context") or ""
+    att = (state.get("attachment_context") or "").strip()
+    if att:
+        att_block = f"【用户本轮上传的医疗报告 / 检查图片解析内容】\n{att}"
+        ctx = f"{att_block}\n\n{ctx}" if ctx and ctx != "（无相关资料）" else att_block
+
     chain = get_generation_chain()
     answer = chain.invoke({
-        "context": state["context"],
+        "context": ctx,
         "question": state["question"],
-        "user_statement": _build_user_statement(state.get("history"),
-                                                state.get("long_term_memory") or ""),
+        "user_statement": _build_user_statement(
+            state.get("history"),
+            state.get("long_term_memory") or "",
+            state.get("patient_profile") or "",
+            att,
+        ),
     })
     return {"answer": answer}
 
@@ -902,7 +1092,7 @@ def node_chat_generate(state: GraphState) -> GraphState:
             # 入口规则门直连、以及 ack/chitchat 从检索子图掉头回来）
             _intent_step(state),
             _make_step("对话式回答", {
-                "act": state.get("dialogue_act", "—"),
+                "act": state.get("dialogue_act") or "—",
                 "retrieval": "已跳过",
             }),
         ],
@@ -1027,7 +1217,7 @@ def _route_after_retrieval(state: GraphState, clarify_ok: bool = True) -> str:
         # ⑤：库里没资料，但确定性计算给出了答案 —— 那同样是一种"可回答的证据"。
         # 少了这一条，eGFR 这类问题会被判成"资料不足"去追问或拒答，工具就白算了。
         # ⚠️ 只在**本轮的** tool_result 上生效（它在 node_classify_intent 里按轮清零）。
-        if state.get("tool_result"):
+        if state.get("tool_result") or (state.get("attachment_context") or "").strip():
             return "generate"
         return "human_review" if _should_ask_user(state, clarify_ok) else "insufficient"
     return "generate"
@@ -1158,16 +1348,13 @@ def node_grade(state: GraphState) -> GraphState:
 
     from .rag_chain import get_evidence_grade_chain, parse_grade_output  # 延迟导入
 
-    try:
-        raw = get_evidence_grade_chain().invoke({
-            "question": state["question"],
-            "context": state.get("context") or "",
-        })
-        verdict, reason = parse_grade_output(str(raw))
-    except Exception as e:
-        # fail-open：分级层绝不能自己变成故障点（与 parse_unsupported 同纪律）
-        print(f"[证据分级] 调用失败，按『资料够用』处理: {type(e).__name__}: {e}")
-        return {}
+    # 不在此吞掉 LLM 异常：交给节点级 RetryPolicy 重试，耗尽后由 _degrade_grade
+    # 按 fail-open（Command(goto="generate")）放行，保证重试与降级可观测。
+    raw = get_evidence_grade_chain().invoke({
+        "question": state["question"],
+        "context": state.get("context") or "",
+    })
+    verdict, reason = parse_grade_output(str(raw))
 
     if verdict == "sufficient":
         return {
@@ -1177,10 +1364,15 @@ def node_grade(state: GraphState) -> GraphState:
             })],
         }
 
+    # 判不足时同步清空检索资料与 sources：若同时启用了工具节点（tool_result 非空），
+    # 下游路由会走 generate，不能把已判不足的无关资料/引用编号混进回答与前端证据栏。
+    tool_res = state.get("tool_result") or {}
     return {
         "grade": {"verdict": "insufficient", "reason": reason},
-        # 关键一步：把结论落回既有通道，让原来的路由原样接管
         "evidence_state": "none",
+        "docs": [],
+        "sources": [],
+        "context": tool_res.get("text", "") if isinstance(tool_res, dict) else "",
         "trace": [_make_step("证据分级", {
             "verdict": "资料沾边但答不了 → 走无资料路径",
             "reason": reason,
@@ -1216,14 +1408,24 @@ def node_tool(state: GraphState) -> GraphState:
         return {}
     if policy_for(state.get("dialogue_act"))["answer"] != "medical":
         return {}
-    from .medical_tools import DISCLAIMER as TOOL_DISCLAIMER
-    from .medical_tools import compute_for_question
+    from . import medical_tools as mt
 
-    result = compute_for_question(state.get("question") or "")
+    q = state.get("question") or ""
+    extra_parts = [
+        (state.get("patient_profile") or "").strip(),
+        (state.get("attachment_context") or "").strip()[:1200],
+    ]
+    extra = "\n".join(p for p in extra_parts if p)
+    tool_query = f"{q}\n{extra}" if extra else q
+    if mt.compute_for_question is mt._DEFAULT_COMPUTE_FOR_QUESTION:
+        # 生产路径：LLM 故障抛出以触发 RetryPolicy + _degrade_tool
+        result = mt._compute_for_question_core(tool_query, raise_on_llm_error=True)
+    else:
+        result = mt.compute_for_question(tool_query)
     if not result:
         return {}
     text = (f"【确定性计算结果 · {result['tool']}】\n"
-            f"{result['summary']}\n（{TOOL_DISCLAIMER}）")
+            f"{result['summary']}\n（{mt.DISCLAIMER}）")
     context = state.get("context") or ""
     return {
         "tool_result": {**result, "text": text},
@@ -1255,13 +1457,14 @@ def node_recall(state: GraphState) -> GraphState:
         return {}
     if policy_for(state.get("dialogue_act"))["answer"] != "medical":
         return {}
-    from .long_term_memory import recall
-
-    try:
-        items, text = recall()
-    except Exception as e:
-        print(f"[长期记忆] 读取失败，跳过: {type(e).__name__}: {e}")
+    # 记忆按用户分桶（T57）：拿不到 user_id 就不读 —— 详见 long_term_memory._ns
+    # 里"为什么不退回公共桶"。这条与"开关关闭"表现一致（静默不注入）。
+    user_id = state.get("user_id")
+    if not user_id:
         return {}
+    from . import long_term_memory as ltm
+
+    items, text = ltm.recall(user_id)
     if not items:
         return {}
     return {
@@ -1280,25 +1483,29 @@ def node_remember(state: GraphState) -> GraphState:
     降级轮（generate 直接 END）、insufficient、chat 都不经过这里，这是刻意的：
     抽取要基于"一轮完整问答"，残句和兜底文案里没有什么可记的。
 
-    代价：每轮 **+1 次 LLM 调用**（抽取长期事实）。失败一律当"这轮没记的"，
-    不影响回答（fail-open，与 ④⑤ 同一纪律）。
+    代价：每轮 **+1 次 LLM 调用**（抽取长期事实）。失败交由节点级 RetryPolicy
+    与 `_degrade_remember` 兜底，不影响回答。
     """
     if not settings.long_term_memory_enabled:
         return {}
-    from .long_term_memory import KIND_LABELS, learn_from_turn
-
-    try:
-        written = learn_from_turn(state.get("question") or "", state.get("answer") or "")
-    except Exception as e:
-        print(f"[长期记忆] 写入失败，跳过: {type(e).__name__}: {e}")
+    user_id = state.get("user_id")
+    if not user_id:
         return {}
+    from . import long_term_memory as ltm
+
+    q = state.get("question") or ""
+    ans = state.get("answer") or ""
+    if ltm.learn_from_turn is ltm._DEFAULT_LEARN_FROM_TURN:
+        written = ltm._learn_from_turn_core(user_id, q, ans, raise_on_llm_error=True)
+    else:
+        written = ltm.learn_from_turn(user_id, q, ans)
     if not written:
         return {}
     return {
         "memory_written": written,
         "trace": [_make_step("记忆写入", {
             "count": len(written),
-            "items": [f"{KIND_LABELS[w['kind']]}：{w['text']}" for w in written],
+            "items": [f"{ltm.KIND_LABELS[w['kind']]}：{w['text']}" for w in written],
         })],
     }
 
@@ -1381,10 +1588,13 @@ def build_retrieval_graph():
     trace"这条约束随之解除（成因与实测证据见 `RetrievalInput` 的 docstring）。
     """
     g = StateGraph(GraphState, input_schema=RetrievalInput, output_schema=RetrievalOutput)
-    g.add_node("rewrite", node_rewrite, **_node_opts("rewrite"))
-    g.add_node("route", node_route, **_node_opts("route"))
-    g.add_node("retrieve", node_retrieve, **_node_opts("retrieve"))
-    g.add_node("rerank", node_rerank, **_node_opts("rerank"))
+    # ⚠️ 子图**必须自己包一层** `_timed`：父图的 `add_node("retrieval", ...)` 包的是
+    # 编译后的子图整体，包不到它内部的节点 —— 只包父图会丢掉 rewrite/route/
+    # retrieve/rerank 这四个（恰恰是最需要看耗时的）。
+    g.add_node("rewrite", _timed("rewrite", node_rewrite), **_node_opts("rewrite"))
+    g.add_node("route", _timed("route", node_route), **_node_opts("route"))
+    g.add_node("retrieve", _timed("retrieve", node_retrieve), **_node_opts("retrieve"))
+    g.add_node("rerank", _timed("rerank", node_rerank), **_node_opts("rerank"))
 
     g.set_entry_point("rewrite")
     # 阶段一：ack / chitchat 在检索前掉头（子图直接结束，由父图接住送往 chat）
@@ -1420,17 +1630,20 @@ def build_graph(checkpointer=None):
     """
     clarify_ok = checkpointer is not None
     g = StateGraph(GraphState)
-    g.add_node("intent", node_classify_intent)
+    # ⚠️ 每个节点都包一层 `_timed`（阶段六 Step 0）。新增节点时照抄这个写法。
+    # `retrieval` 是编译好的子图、**刻意不包**：它内部四个节点已各自计时，
+    # 再包一层会把子图总耗时混进同一个列表，读起来像"多了一个叫 retrieval 的节点"。
+    g.add_node("intent", _timed("intent", node_classify_intent))
     g.add_node("retrieval", build_retrieval_graph())
-    g.add_node("recall", node_recall, **_node_opts("recall"))
-    g.add_node("tool", node_tool, **_node_opts("tool"))
-    g.add_node("grade", node_grade, **_node_opts("grade"))
-    g.add_node("human_review", node_human_review)   # interrupt 节点：刻意不挂可靠性参数
-    g.add_node("generate", node_generate, **_node_opts("generate"))
-    g.add_node("ground_check", node_ground_check, **_node_opts("ground_check"))
-    g.add_node("remember", node_remember, **_node_opts("remember"))
-    g.add_node("insufficient", node_answer_insufficient, **_node_opts("insufficient"))
-    g.add_node("chat", node_chat_generate, **_node_opts("chat"))
+    g.add_node("recall", _timed("recall", node_recall), **_node_opts("recall"))
+    g.add_node("tool", _timed("tool", node_tool), **_node_opts("tool"))
+    g.add_node("grade", _timed("grade", node_grade), **_node_opts("grade"))
+    g.add_node("human_review", _timed("human_review", node_human_review))   # interrupt 节点：刻意不挂可靠性参数
+    g.add_node("generate", _timed("generate", node_generate), **_node_opts("generate"))
+    g.add_node("ground_check", _timed("ground_check", node_ground_check), **_node_opts("ground_check"))
+    g.add_node("remember", _timed("remember", node_remember), **_node_opts("remember"))
+    g.add_node("insufficient", _timed("insufficient", node_answer_insufficient), **_node_opts("insufficient"))
+    g.add_node("chat", _timed("chat", node_chat_generate), **_node_opts("chat"))
 
     g.set_entry_point("intent")
     g.add_conditional_edges(
@@ -1527,6 +1740,116 @@ async def get_graph():
 # ============================================================================
 # 流式问答（生产入口）
 # ============================================================================
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def _partial_tag_len(text: str, tag: str) -> int:
+    """检查 text 末尾是否恰好是 tag 的真前缀，返回需暂留的后缀长度。"""
+    max_len = min(len(text), len(tag) - 1)
+    for n in range(max_len, 0, -1):
+        if text.endswith(tag[:n]):
+            return n
+    return 0
+
+
+class _ThinkStreamSplitter:
+    """零延迟拆分模型正文里的 `<think>...</think>` 思考块（兼容 Ollama/vLLM 推理模型）。"""
+
+    def __init__(self) -> None:
+        self.in_think = False
+        self._buf = ""
+        self._trim_after_close = False
+
+    def feed(self, text: str) -> list[tuple[str, str]]:
+        if not text:
+            return []
+        self._buf += text
+        out: list[tuple[str, str]] = []
+        while self._buf:
+            if self._trim_after_close:
+                stripped = self._buf.lstrip("\r\n")
+                if not stripped:
+                    self._buf = ""
+                    break
+                self._buf = stripped
+                self._trim_after_close = False
+
+            if not self.in_think:
+                idx = self._buf.find(_THINK_OPEN)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(("token", self._buf[:idx]))
+                    self._buf = self._buf[idx + len(_THINK_OPEN):]
+                    self.in_think = True
+                    continue
+                hold = _partial_tag_len(self._buf, _THINK_OPEN)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    out.append(("token", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
+            else:
+                idx = self._buf.find(_THINK_CLOSE)
+                if idx != -1:
+                    if idx > 0:
+                        out.append(("reasoning", self._buf[:idx]))
+                    self._buf = self._buf[idx + len(_THINK_CLOSE):]
+                    self.in_think = False
+                    self._trim_after_close = True
+                    continue
+                hold = _partial_tag_len(self._buf, _THINK_CLOSE)
+                emit_len = len(self._buf) - hold
+                if emit_len > 0:
+                    out.append(("reasoning", self._buf[:emit_len]))
+                    self._buf = self._buf[emit_len:]
+                break
+        return out
+
+    def flush(self) -> list[tuple[str, str]]:
+        if not self._buf:
+            return []
+        kind = "reasoning" if self.in_think else "token"
+        rest = self._buf
+        self._buf = ""
+        return [(kind, rest)]
+
+
+def _strip_think_tags(text: str) -> tuple[str, str]:
+    """从完整文本中分离 `<think>...</think>`，返回 `(reasoning, clean_answer)`。"""
+    if not text or _THINK_OPEN not in text:
+        return "", text or ""
+    splitter = _ThinkStreamSplitter()
+    parts = splitter.feed(text) + splitter.flush()
+    reasoning = "".join(chunk for kind, chunk in parts if kind == "reasoning").strip()
+    answer = "".join(chunk for kind, chunk in parts if kind == "token").strip()
+    return reasoning, answer
+
+
+def _stage_label_for_node(node_name: str, update: dict) -> str:
+    """将已完成的图节点映射为下一步的人可读思考阶段提示。"""
+    if node_name == "intent":
+        return "正在组织回复…" if update.get("intent") == "chat" else "正在理解问题并改写检索词…"
+    if node_name == "rewrite":
+        if update.get("dialogue_act") in NON_RETRIEVAL_ACTS:
+            return "正在组织回复…"
+        return "正在检索医学知识库…"
+    if node_name == "route":
+        return "正在混合召回相关医学资料…"
+    if node_name == "retrieve":
+        return "正在精排与筛选高相关依据…"
+    if node_name == "rerank":
+        return "证据已就绪，正在深度思考并生成回答…"
+    if node_name == "tool":
+        return "已完成医学计算，正在生成回答…"
+    if node_name == "grade":
+        return "已完成证据评估，正在生成回答…"
+    if node_name == "generate":
+        return "正在核验引用出处…"
+    return ""
+
+
 async def _astream_run(graph_input, config: dict | None):
     """astream_answer / astream_resume 共用的消费循环（阶段二抽出）。
 
@@ -1537,12 +1860,15 @@ async def _astream_run(graph_input, config: dict | None):
     graph = await get_graph()
 
     trace_acc: list[dict] = []
+    timings_acc: list[dict] = []
     final_sources: list[dict] | None = None
     final_answer = ""
     final_suffix = ""
     final_grounding: dict | None = None
     emitted_tokens = False
+    emitted_reasoning = False
     interrupted = False
+    think_splitter = _ThinkStreamSplitter()
 
     # 会出字的三个节点。**新增节点务必同步加进来**——漏掉的后果是它的 token
     # 全被过滤掉，只剩下面 final_answer 兜底补发：能看到完整回答、但没有流式效果，
@@ -1552,15 +1878,27 @@ async def _astream_run(graph_input, config: dict | None):
     async for mode, chunk in graph.astream(
         graph_input, config=config, stream_mode=["updates", "messages"]
     ):
-        # ---- 模型 token 流 ----
+        # ---- 模型 token 流（含思考过程 reasoning_content 与正文 content）----
         if mode == "messages":
             msg, meta = chunk
             if meta.get("langgraph_node") not in STREAMING_NODES:
                 continue
+            ak = getattr(msg, "additional_kwargs", None) or {}
+            reasoning = ak.get("reasoning_content") or ak.get("reasoning") or ""
+            if reasoning:
+                emitted_reasoning = True
+                yield json.dumps({"type": "reasoning", "data": str(reasoning)}, ensure_ascii=False)
             text = getattr(msg, "content", "") or ""
             if text:
-                emitted_tokens = True
-                yield json.dumps({"type": "token", "data": text}, ensure_ascii=False)
+                for kind, part in think_splitter.feed(text):
+                    if not part:
+                        continue
+                    if kind == "reasoning":
+                        emitted_reasoning = True
+                        yield json.dumps({"type": "reasoning", "data": part}, ensure_ascii=False)
+                    else:
+                        emitted_tokens = True
+                        yield json.dumps({"type": "token", "data": part}, ensure_ascii=False)
             continue
 
         # ---- 节点状态更新 ----
@@ -1596,6 +1934,14 @@ async def _astream_run(graph_input, config: dict | None):
                     yield json.dumps({"type": "trace", "data": trace_acc}, ensure_ascii=False)
             if "sources" in update:
                 final_sources = update["sources"]        # 缓存，最后统一推送
+            if "node_timings" in update:
+                # 每节点耗时（阶段六 Step 0）。入口节点发的是重置哨兵（不是 list），
+                # 与 trace 同样的处理：跳过它，避免 extend 报错。
+                # 只在最后推一次（不逐步推）：面板是"这一轮各步花了多久"的整体视图，
+                # 逐步推会让前端收到 9 次几乎相同的列表。
+                steps = update["node_timings"]
+                if isinstance(steps, list):
+                    timings_acc.extend(steps)
             if "answer" in update:
                 final_answer = update["answer"]
             if "answer_suffix" in update:
@@ -1605,10 +1951,31 @@ async def _astream_run(graph_input, config: dict | None):
                 # 它若调了 L2，那些 token 会被过滤掉，不会混进回答。
                 final_grounding = update["grounding"]
 
+            stage_label = _stage_label_for_node(_node_name, update)
+            if stage_label and not emitted_tokens:
+                yield json.dumps({"type": "stage", "data": stage_label}, ensure_ascii=False)
+
+    # 冲刷 `<think>` 拆分器末尾残留缓冲
+    for kind, part in think_splitter.flush():
+        if not part:
+            continue
+        if kind == "reasoning":
+            emitted_reasoning = True
+            yield json.dumps({"type": "reasoning", "data": part}, ensure_ascii=False)
+        else:
+            emitted_tokens = True
+            yield json.dumps({"type": "token", "data": part}, ensure_ascii=False)
+
     if interrupted:
         # 图已暂停：不推 sources、不做整段兜底。
         # 前端把 clarification_request 当作本轮终点（见 Chat.tsx 的 gotClarify），
         # 若照常推 sources=[] 会与「流中断检测」逻辑打架。
+        #
+        # 但 **timings 要推**：澄清轮同样跑了 rewrite/route/retrieve/rerank/grade，
+        # 正是"这一轮慢在哪"最有价值的样本之一。它是纯观测量，不参与前端的
+        # "本轮是否结束"判定（那只认 sources / error / clarify），所以排在
+        # clarification_request 之后是安全的。
+        yield json.dumps({"type": "timings", "data": timings_acc}, ensure_ascii=False)
         return
 
     # 节点在 token 流**之后**追加的确定性文本（兜底路径的免责声明）不在 messages 流里，
@@ -1620,18 +1987,29 @@ async def _astream_run(graph_input, config: dict | None):
     # 兜底：若 messages 模式没捕获到 token（模型未按流式返回），一次性补发完整回答，
     # 保证前端一定能拿到内容，不会出现"空回答"。
     if not emitted_tokens and final_answer:
-        yield json.dumps({"type": "token", "data": final_answer}, ensure_ascii=False)
+        fallback_reasoning, clean_answer = _strip_think_tags(final_answer)
+        if fallback_reasoning and not emitted_reasoning:
+            yield json.dumps({"type": "reasoning", "data": fallback_reasoning}, ensure_ascii=False)
+        if clean_answer:
+            yield json.dumps({"type": "token", "data": clean_answer}, ensure_ascii=False)
 
     # 引用编号被剥除 / 追加了忠实性提示 → 推 correction，前端据此替换整段回答。
     # token 事件只能追加，所以这是前端**唯一**能反映"剥除"的入口。
     # 位置在 sources 之前：它是**内容**事件，与 token 流归为一组。
     # ⚠️ main.py 必须消费它并覆盖 full_answer，否则页面显示修正版、库里存原始版。
     if final_grounding and final_grounding.get("corrected_answer"):
+        _, clean_corrected = _strip_think_tags(final_grounding["corrected_answer"])
         yield json.dumps({"type": "correction", "data": {
-            "answer": final_grounding["corrected_answer"],
+            "answer": clean_corrected,
             "invalid_citations": final_grounding.get("invalid_citations", []),
             "verdict": final_grounding.get("verdict", ""),
         }}, ensure_ascii=False)
+
+    # 每节点耗时（阶段六 Step 0）。位置**必须在 sources 之前**：前端把 sources
+    # 当作本轮的终点事件，排在它后面的类型不会再被处理。
+    # 单独一个事件类型（不塞进 trace）：trace 是"做了什么"、timings 是"花了多久"，
+    # 分开才能让面板各自渲染，也不会让 eval_dialogue 的 trace 断言变脆。
+    yield json.dumps({"type": "timings", "data": timings_acc}, ensure_ascii=False)
 
     yield json.dumps({"type": "sources", "data": final_sources or []}, ensure_ascii=False)
 
@@ -1640,6 +2018,9 @@ async def astream_answer(
     question: str,
     history: list[dict] | None = None,
     config: dict | None = None,
+    user_id=None,
+    patient_profile: str = "",
+    attachment_context: str = "",
 ):
     """流式问答：全程走 LangGraph（意图分流 + 检索子图 + 生成节点）
 
@@ -1665,8 +2046,21 @@ async def astream_answer(
 
     checkpointer 开启时 config 必传（langgraph 要求 thread_id），
     main.py 已按 conversation_id 组装；不传会在 astream 处直接报错。
+
+    user_id（T57）：只喂给长期记忆分桶（`node_recall` / `node_remember`）。
+    main.py 从 `get_current_user` 取；**必须在进生成器之前取好 int/str 传进来**
+    —— 请求作用域的 db session 在流开始迭代时已关闭，届时 `user.id` 会抛
+    DetachedInstanceError（见 main.py 的同名注释）。
     """
-    initial = {"question": question, "history": history or [], "trace": []}
+    initial = {
+        "question": question,
+        "history": history or [],
+        "trace": [],
+        "patient_profile": patient_profile or "",
+        "attachment_context": attachment_context or "",
+    }
+    if user_id is not None:
+        initial["user_id"] = str(user_id)
     async for payload in _astream_run(initial, config):
         yield payload
 

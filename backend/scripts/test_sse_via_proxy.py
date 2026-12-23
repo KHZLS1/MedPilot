@@ -1,7 +1,20 @@
-"""测试通过 Vite proxy 访问 chat 接口，确认 SSE 流式是否正常"""
+"""测试通过 Vite proxy 访问 chat 接口，确认 SSE 流式是否正常
+
+⚠️ /api/chat 需要 Bearer JWT（阶段五 / T57），所以这里现签一个临时 token。
+"""
+import atexit
 import json
+import sys
 import urllib.request
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _auth_token import auth_headers, drop_user, mint_token  # noqa: E402
+
+token, username = mint_token("user")
+atexit.register(drop_user, username)
 
 url = "http://127.0.0.1:5173/api/chat"
 data = json.dumps({"question": "高血压能吃党参吗"}).encode("utf-8")
@@ -9,7 +22,7 @@ data = json.dumps({"question": "高血压能吃党参吗"}).encode("utf-8")
 req = urllib.request.Request(
     url,
     data=data,
-    headers={"Content-Type": "application/json"},
+    headers={"Content-Type": "application/json", **auth_headers(token)},
     method="POST"
 )
 

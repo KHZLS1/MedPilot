@@ -13,6 +13,8 @@ import Icon from './Icon'
 export default function DocumentPanel({ onClose }: { onClose: () => void }) {
   const [files, setFiles] = useState<UploadedFile[]>([])
   const [uploading, setUploading] = useState(false)
+  const [docErr, setDocErr] = useState('')
+  const [docNotice, setDocNotice] = useState('')
   const [ingesting, setIngesting] = useState(false)
   const [progress, setProgress] = useState<IngestProgress | null>(null)
   const [ingestMsg, setIngestMsg] = useState('')
@@ -25,7 +27,7 @@ export default function DocumentPanel({ onClose }: { onClose: () => void }) {
       const list = await listUploads()
       setFiles(list)
     } catch (e) {
-      console.error('加载文档列表失败:', e)
+      setDocErr(e instanceof Error ? e.message : '加载文档列表失败')
     }
   }
 
@@ -46,11 +48,14 @@ export default function DocumentPanel({ onClose }: { onClose: () => void }) {
     const file = e.target.files?.[0]
     if (!file) return
     setUploading(true)
+    setDocErr('')
+    setDocNotice('')
     try {
-      await uploadDocument(file)
+      const res = await uploadDocument(file)
       await loadFiles()
+      setDocNotice(`已上传「${res?.filename || file.name}」，正在后台向量化索引`)
     } catch (e) {
-      console.error('上传失败:', e)
+      setDocErr(e instanceof Error ? e.message : '上传失败，请稍后重试')
     } finally {
       setUploading(false)
       if (fileInputRef.current) fileInputRef.current.value = ''
@@ -59,11 +64,14 @@ export default function DocumentPanel({ onClose }: { onClose: () => void }) {
 
   async function handleDelete(target: UploadedFile) {
     if (!confirm(`确定删除 ${target.filename} 吗？\n（同时会移除该文档已入库的向量）`)) return
+    setDocErr('')
+    setDocNotice('')
     try {
       await deleteUpload(target.id)
       setFiles((prev) => prev.filter((f) => f.id !== target.id))
+      setDocNotice(`已删除「${target.filename}」`)
     } catch (e) {
-      console.error('删除失败:', e)
+      setDocErr(e instanceof Error ? e.message : '删除失败，请稍后重试')
     }
   }
 
@@ -118,6 +126,18 @@ export default function DocumentPanel({ onClose }: { onClose: () => void }) {
               {uploading ? '上传中…' : '点击选择文件（PDF / Word / TXT / MD / CSV）'}
             </div>
           </div>
+          {docErr && (
+            <div className="triage-error" style={{ marginTop: 8 }}>
+              <Icon name="alert" size="sm" />
+              {docErr}
+            </div>
+          )}
+          {docNotice && (
+            <div className="triage-notice" style={{ marginTop: 8 }}>
+              <Icon name="check" size="sm" />
+              {docNotice}
+            </div>
+          )}
         </section>
 
         {/* 已上传文档列表 */}
@@ -162,7 +182,7 @@ export default function DocumentPanel({ onClose }: { onClose: () => void }) {
               <input
                 type="number"
                 value={ingestLimit}
-                onChange={(e) => setIngestLimit(Number(e.target.value))}
+                onChange={(e) => setIngestLimit(Math.max(1, Number(e.target.value) || 1))}
                 min={1}
                 disabled={ingesting}
                 className="ingest-input"

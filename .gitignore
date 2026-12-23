@@ -5,81 +5,57 @@ __pycache__/
 .venv/
 venv/
 env/
+.ruff_cache/
+.pytest_cache/
 *.db
+*.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 
-# 环境变量
+# 环境变量与敏感密钥（严禁提交真实密钥）
+.env
 backend/.env
 .env.local
 .env.*.local
 
-# 向量库与模型缓存
+# 向量库、日志与模型缓存
 chroma_db/
 milvus_data/
+logs/
+backend/logs/
+*.log
 *.bin
 *.faiss
 models_cache/
 huggingface/
 
-# 前端
+# 前端构建产物与依赖
 node_modules/
 dist/
 build/
 .vite/
-*.log
 
-# IDE
+# IDE 与系统临时文件
 .vscode/
 .idea/
 *.swp
 .DS_Store
-
-# Office / WPS 临时锁文件
-# 打开文档时生成、关闭即删。曾误入库一次（~$项目开发进度表-医疗RAG.xlsx）——
-# 上面那条 `/项目开发进度表-医疗RAG.xlsx` 是精确匹配，挡不住带前缀的锁文件，故单独加通配。
-# ⚠️ 注意：.gitignore 只挡未跟踪文件；已经被跟踪的文件必须先 `git rm --cached` 才生效。
+Thumbs.db
 ~$*
 
-# 上传文件
+# 用户上传文件
 uploads/
+backend/uploads/
 
-# 生成数据与原始数据集（体积大，可由脚本/公开源重现，不入库）
+# 生成数据与原始大规模数据集（体积大，可由脚本/公开源重现，不入库）
 backend/data/
 Chinese-medical-dialogue-data-master/
-# ⚠️ 例外（已用 git add -f 强制入库）：下列文件不是生成物，而是「评估可复现」的输入，
-# 丢了拿不回来。改这条规则对它们无效，要增删请用 `git rm --cached` / `git add -f`：
-#   backend/data/tuned_weights.json           运行期读取的检索权重（读不到会 fallback 到代码默认值）
-#   backend/data/eval/eval_testset.json       冻结的 50 题检索测试集（md5 是参考点的一部分）
+# 例外（已通过 git add -f 纳入仓库的评估冻结基准）：
+#   backend/data/tuned_weights.json
+#   backend/data/eval/eval_testset.json
 #   backend/data/eval/eval_testset_small.json
-#   backend/data/eval/adversarial_set.json    手写 64 条 9 组对抗集
-#   backend/data/eval/weight_tuning.json      0.3/0.7 权重网格搜索的原始记录
-#   backend/data/eval/baselines/*.json        参考基线（eval compare 要读）
-#   backend/data/frozen/rewrite_frozen.json   冻结改写集（A/B 两边吃同一份改写结果的唯一保证；
-#                                             不绑 Prompt 指纹，故与 cache/ 区别对待，
-#                                             生成见 scripts/freeze_rewrite_cache.py）
-# 仍不入库：cache/（绑 Prompt 指纹，见 rewrite_cache.py）、history/、*_results.json、
-#           bm25_docs.pkl（516MB）、by_department/
-
-# 本地工作区数据与 IDE 产物（不入库）
-# 例外：AI 工作记忆 MEMORY.md 入库（跨设备同步）；同目录的日期日志仍留本地
-.workbuddy/*
-!.workbuddy/memory/
-.workbuddy/memory/*
-!.workbuddy/memory/MEMORY.md
-.trae-html-share-packages/
-
-.dumate/
-
-# 项目内部文档（方案 / 实施计划 / 面试材料 / 进度表，仅保留在本地，不入库）
-# 前导 `/` = 只匹配仓库根目录，避免误伤 backend 下的同名文件
-/RAG七步实施指南.md
-/RAG评估指南.html
-/多轮对话连贯性修复方案.md
-/多轮对话连贯性问题_专家咨询稿.md
-/实施计划_契约封闭与证据二档.md
-/实施计划_阶段一_对话行为与策略矩阵.md
-/实施计划_阶段二_检查点与人工澄清.md
-/实施计划_阶段三_指代消解.md
-/实施计划_阶段四_忠实性校验.md
-/面试可讲内容_医疗RAG.md
-/项目开发进度表-医疗RAG.xlsx
+#   backend/data/eval/adversarial_set.json
+#   backend/data/eval/weight_tuning.json
+#   backend/data/eval/baselines/*.json
+#   backend/data/frozen/rewrite_frozen.json
