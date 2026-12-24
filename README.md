@@ -15,7 +15,7 @@
 [![MySQL](https://img.shields.io/badge/MySQL-8.0%20%2B%20Alembic-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
 
-[核心特性](#-核心特性) · [系统架构](#-系统架构) · [工程设计亮点](#-工程设计亮点) · [快速开始](#-快速开始) · [接口总览](#-接口总览) · [测试与评估](#-测试与评估) · [安全与声明](#-医疗安全与免责声明)
+[核心特性](#-核心特性) · [界面预览](#-界面预览) · [系统架构](#-系统架构) · [工程设计亮点](#-工程设计亮点) · [快速开始](#-快速开始) · [接口总览](#-接口总览) · [测试与评估](#-测试与评估) · [安全与声明](#-医疗安全与免责声明)
 
 </div>
 
@@ -34,6 +34,61 @@
 | **🧮 确定性临床计算器** | 零 LLM 纯代码循证公式工具箱：中国成人 BMI、CKD-EPI 2021 eGFR 肾功能分期、儿童对乙酰氨基酚/布洛芬按体重安全封顶剂量、中国指南成人血压分级、HbA1c ↔ eAG 平均血糖换算，结果可一键带入问诊。 |
 | **🔌 多厂商模型配置中心** | 内置 **8 家主流厂商预设**（硅基流动 / DeepSeek / 阿里通义 / 智谱 / Kimi / 火山方舟 / OpenAI / 本地 Ollama）+ 自定义 OpenAI 兼容接口；支持**跨厂商视觉/语音能力自动复用**、Fernet 密钥加密落库、**管理员全局默认 + 普通用户个人私有覆盖**。 |
 | **🛡️ 安全网与运维大屏** | 高危急症（胸痛、卒中、呼吸困难、大出血等）秒级确定性拦截并触发 120 急救指引（含科普问答豁免防误杀）；全路由 Fail-Closed JWT 鉴权、滑动窗口接口限流、运行观测/排班/用户管理控制台与五屏展厅数据大屏（`#/screen`）。 |
+
+---
+
+## 🖼️ 界面预览
+
+### 循证问诊工作台（主界面）
+
+<div align="center">
+  <img src="docs/screenshots/02-chat-workspace.png" alt="循证问诊工作台：实时思考过程、本轮用时、可点击溯源角标与右侧证据链" width="100%" />
+  <br />
+  <sub>实时 SSE 流式思考与本轮用时 · <code>[1]–[5]</code> 可点击出处溯源 · 自动注入个人健康档案与用药禁忌提醒 · 右侧 60.5 万+ 医学语料证据链</sub>
+</div>
+
+<br />
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/03-profile-trends.png" alt="健康档案与 14 项化验指标 SVG 趋势曲线" width="100%" />
+      <br />
+      <b>健康档案与化验指标趋势</b><br />
+      <sub>账号私有健康档案 + 14 项关键化验指标自动归档与临床参考色带 SVG 趋势图，支持一键带入问诊分析</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/04-smart-triage.png" alt="智能分诊、高德百度附近医院导航与排班号源预约" width="100%" />
+      <br />
+      <b>智能分诊、医院导航与排班预约</b><br />
+      <sub>融合主诉与既往病史输出推荐科室、紧急度与置信度，联动高德/百度附近医院导航与 7 天滚动号源预约</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/05-llm-config.png" alt="多厂商大模型配置中心与跨厂商多模态能力混搭" width="100%" />
+      <br />
+      <b>多厂商模型中心与跨厂商多模态混搭</b><br />
+      <sub>内置 8 家主流云端/本地模型预设与 Fernet 密钥加密；支持纯文本主模型跨厂商复用视觉 OCR 与云端语音</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/06-calculator.png" alt="零大模型误差确定性临床计算工具箱" width="100%" />
+      <br />
+      <b>确定性临床计算工具箱</b><br />
+      <sub>纯代码循证计算 BMI / CKD-EPI 2021 eGFR / 儿童退热剂量 / 血压分级 / HbA1c，结果一键带入问诊</sub>
+    </td>
+  </tr>
+</table>
+
+<details>
+<summary><b>📸 展开查看：登录与项目能力展示门户</b></summary>
+<br />
+<div align="center">
+  <img src="docs/screenshots/01-login.png" alt="登录与项目能力展示门户" width="92%" />
+  <br />
+  <sub>实时探测后端 Milvus 知识库在线条数（605,268 条），内置账号注册/登录与核心能力导览</sub>
+</div>
+</details>
 
 ---
 
@@ -104,7 +159,8 @@
 ├── docker-compose.yml              # 一键容器化编排（MySQL + Milvus + Backend + Frontend）
 ├── docs/
 │   ├── architecture.drawio         # 系统架构图 draw.io 可编辑源文件
-│   └── architecture.png            # 2x 高清架构图（README 渲染用）
+│   ├── architecture.png            # 2x 高清架构图（README 渲染用）
+│   └── screenshots/                # 界面预览高清截图（6 张 16:10 宽屏实拍）
 ├── pyproject.toml                  # 统一项目元数据与依赖声明
 ├── backend/
 │   ├── Dockerfile
