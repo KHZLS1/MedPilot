@@ -104,36 +104,51 @@
 
 ## 🧠 工程设计亮点
 
-### 1. 对话行为策略矩阵（不只是「检索 → 生成」）
+### 1. 对话行为策略矩阵
 
-多轮医疗对话的核心难点在于区分**要不要检索、用哪句去检索、没资料时怎么说**。本系统在查询改写同一次 LLM 调用中顺带产出 `dialogue_act` 与跨轮 `focus_entity`（零额外延迟），由 [dialogue_policy.py](backend/app/dialogue_policy.py) 统一裁决：
+在查询改写同一次 LLM 调用中零延迟产出 `dialogue_act` 与跨轮 `focus_entity`，由 [dialogue_policy.py](backend/app/dialogue_policy.py) 统一裁决检索与回复路径：
 
-| `dialogue_act` | 是否检索 | 检索与精排用词 | 证据充足 | 证据不足 | 跨轮焦点实体 |
+| 行为类型 | 是否检索 | 检索与精排用词 | 证据充足 | 证据不足 | 焦点实体 |
 | :--- | :---: | :--- | :--- | :--- | :---: |
-| `new_question` | 是 | **原始问题**（丢弃改写） | `MEDICAL`（引用 + 免责声明） | 先 `interrupt()` 追问，否则 `INSUFFICIENT` | 更新 |
-| `followup` | 是 | **改写后问题**（补全指代） | `MEDICAL`（引用 + 免责声明） | 先 `interrupt()` 追问，否则 `INSUFFICIENT` | 更新 |
-| `ack` / `chitchat` | 否 | 跳过检索 | `CHAT`（简短回应，无引用无声明） | 同左 | 保持不变 |
+| `new_question` | ✅ | **原始问题**（弃用改写） | `MEDICAL`（溯源 + 声明） | `interrupt()` 追问 → `INSUFFICIENT` | 更新 |
+| `followup` | ✅ | **改写问题**（补全指代） | `MEDICAL`（溯源 + 声明） | `interrupt()` 追问 → `INSUFFICIENT` | 更新 |
+| `ack` / `chitchat` | ❌ | 跳过检索 | `CHAT`（简短自然回应） | 同左 | 保持 |
 
-> **实测依据**：在自足问题上改写反而降低召回命中率（无改写 `Hit@5 = 0.92 / MRR = 0.9067` vs 有改写 `0.70 ~ 0.82`）；而指代追问（「它有什么副作用」）必须依赖改写补全，否则精排得分暴跌触发误拒答。通过策略矩阵的刻意不对称，兼顾了两类场景的精度。
+> [!TIP]
+> **为什么故意“不对称”？** 离线评测实测表明：自足问题改写后召回反而下降（无改写 `Hit@5 = 0.92 / MRR = 0.9067` vs 改写后 `0.70 ~ 0.82`）；而指代追问（「它有什么副作用」）必须依赖改写补全才能命中精排。策略矩阵由此兼顾了两类场景精度。
 
-### 2. 多模态医疗报告、扫描件 OCR 与长报告分块召回
+<br />
 
-- **扫描型 PDF 自动识别**：先由 `pypdf` 抽取文字层；当检测到纯扫描图片 PDF（有效字数 `< 25`）时，自动调用 `PyMuPDF` 以 ~144 DPI 渲染页面并交由视觉大模型逐页提取。
-- **长报告异常优先召回**：支持最高 40,000 字长报告提取；注入 Prompt 前通过 `select_relevant_attachment_chunks` 将长文切块，优先保留包含异常标识（`偏高/偏低/↑/↓/阳性/结节/结论/建议`）及与当前提问高相关的段落，防止数十页年度体检报告尾部的异常结论被截断。
-- **结构化指标沉淀**：确定性正则解析器自动从报告中提取血压、空腹血糖、HbA1c、血脂、肌酐、尿酸、血常规与肝功等 14 项指标，一键归档至用户私有趋势曲线。
+### 2. 多模态医疗报告与长文本异常召回
 
-### 3. 节点级可靠性、忠实性校验与防卡死看门狗
+面向扫描版体检报告、化验单截图与超长病历，构建三段式解析与召回管线：
 
-- **节点级重试与降级**：非流式辅助节点按 `RetryPolicy` 重试，耗尽后由 `error_handler` 返回 `Command(goto=...)` 平滑降级（改写失败退回原句、检索失败转无资料路径）；流式生成节点禁止重试（避免半句拼接），异常时通过 `correction` 事件整段替换为安全提示。
-- **L1 确定性引用防伪造**：`node_ground_check` 自动剥除越界引用 `[n]`；若回答开头自陈「资料未提供 / 无法回答」，则剥除全部引用编号避免出现“答不上来却挂着出处”。
-- **双端 SSE 空闲看门狗**：后端 90s（`_watchdog_iter`）+ 前端 105s 空闲检测，只掐“卡住不动”的连接，不误杀慢速正常流式吐字。
-- **离线模型加载保障**：[app/\_\_init\_\_.py](backend/app/__init__.py) 在 import 最早期注入 `HF_HUB_OFFLINE=1` 与 `TRANSFORMERS_OFFLINE=1`，结合 `resolve_hf_snapshot()` 指向本地快照路径，国内无代理环境零报错启动。
+| 处理阶段 | 核心机制 | 解决痛点 |
+| :--- | :--- | :--- |
+| **扫描件自动 OCR** | 先由 `pypdf` 抽文本；有效字数 `< 25` 时自动用 `PyMuPDF`（~144 DPI）转图并交视觉模型逐页识别 | 避免纯图片扫描 PDF 解析为空白 |
+| **长报告异常优先** | 支持最高 40,000 字提取；注入前按异常信号（`偏高/偏低/↑/↓/阳性/结节/结论`）+ 提问相关性分块召回 | 防止数十页体检报告尾部关键异常被截断 |
+| **指标自动沉淀** | 确定性正则抽取血压、血糖、HbA1c、血脂、肝肾功等 **14 项指标**，一键归档至私有 SVG 趋势图 | 化验单一次性对话升级为长期健康追踪 |
+
+<br />
+
+### 3. 节点级容错、忠实性校验与防卡死防线
+
+把检索、精排、流式生成和离线加载全部纳入确定性防护，避免单点抖动拖垮整轮问诊：
+
+| 防线模块 | 实现方式 | 保障效果 |
+| :--- | :--- | :--- |
+| **节点重试与降级** | 辅助节点按 `RetryPolicy` 重试，耗尽后由 `error_handler` 返回 `Command(goto=...)` 平滑降级；流式节点禁重试并走 `correction` 整段替换 | 改写/检索异常不断链，生成异常不拼残句 |
+| **L1 引用防伪造** | `node_ground_check` 确定性剥除越界引用 `[n]`；回答自陈「资料未提供」时自动剥除全部引用角标 | 杜绝幻觉编号与“答不上来却挂出处” |
+| **双端 SSE 看门狗** | 后端 90s（`_watchdog_iter`）+ 前端 105s 空闲断流检测 | 精准掐断假死连接，不误杀慢速正常输出 |
+| **离线模型加载** | [app/\_\_init\_\_.py](backend/app/__init__.py) 在最早期注入 `HF_HUB_OFFLINE=1` 并映射本地快照路径 | 国内无代理环境零 `SSLEOFError` 启动 |
+
+<br />
 
 ### 4. 多厂商模型中心与多用户权限治理
 
-- **8 家内置厂商 + 自定义接入**：内置硅基流动、DeepSeek、通义千问、智谱清言、Kimi、火山方舟、OpenAI、本地 Ollama 预设，支持表单草稿直测连通性与加密持久化。
-- **跨厂商多模态混搭**：主对话切到纯文本模型（如 DeepSeek 官方）时，图片解读与云端语音可自动或显式复用另一家已配置厂商（如硅基流动 `Qwen3-VL` + `SenseVoiceSmall`）。
-- **多用户隔离**：管理员配置全局默认（MySQL `ai_settings`），普通用户的自定义配置通过请求级 `ContextVar` + 按作用域隔离的 LCEL 链缓存仅作用于本人，互不污染。
+- **8 家内置厂商 + 自定义接口**：覆盖硅基流动、DeepSeek、通义千问、智谱、Kimi、火山方舟、OpenAI、Ollama，支持草稿直测连通性与 Fernet 加密落库。
+- **跨厂商多模态混搭**：主问诊切到纯文本模型（如 DeepSeek 官方）时，图片解读与云端语音可自动或指定复用另一已配置厂商（如硅基流动 `Qwen3-VL` + `SenseVoiceSmall`）。
+- **租户级配置隔离**：管理员维护全局默认配置（MySQL `ai_settings`），普通用户通过请求级 `ContextVar` 与作用域链缓存拥有独立模型覆盖，互不干扰。
 
 ---
 
@@ -210,10 +225,19 @@
 
 ## 🚀 快速开始
 
+> [!IMPORTANT]
+> **首次部署必看（知识库语料与本地模型）**
+> 1. **拉取语料并导入 Milvus**：本仓库不包含原始 358 MB 语料，全新 Milvus 实例默认为空库（0 条医学资料）。请从公开仓库 [Toyhom/Chinese-medical-dialogue-data](https://github.com/Toyhom/Chinese-medical-dialogue-data) 拉取数据集至仓库根目录：
+>    ```bash
+>    git clone https://github.com/Toyhom/Chinese-medical-dialogue-data.git Chinese-medical-dialogue-data-master
+>    ```
+>    （也可在 GitHub 页面点击 **Code → Download ZIP** 解压至仓库根目录的 `Chinese-medical-dialogue-data-master/`），然后执行下方入库步骤写入 Milvus。
+> 2. **本地检索模型**：系统默认开启 `HF_HUB_OFFLINE=1` 避免国内直连 HuggingFace 超时。**首次运行/入库前**需临时设置 `HF_HUB_OFFLINE=0 TRANSFORMERS_OFFLINE=0`（国内可附加 `HF_ENDPOINT=https://hf-mirror.com`）自动缓存一次 `BAAI/bge-large-zh-v1.5` 与 `BAAI/bge-reranker-v2-m3`；若机器无独立 GPU，请在 `backend/.env` 中设置 `RERANKER_DEVICE=cpu`。
+
 ### 方式一：Docker Compose 一键部署（推荐）
 
 ```bash
-# 1. 复制并配置环境变量（务必填写 LLM_API_KEY 和至少 16 位的 AUTH_JWT_SECRET）
+# 1. 复制并配置环境变量（务必填写 LLM_API_KEY、至少 16 位的 AUTH_JWT_SECRET；无 GPU 设 RERANKER_DEVICE=cpu）
 cp backend/.env.example backend/.env
 python -c "import secrets; print('AUTH_JWT_SECRET=' + secrets.token_urlsafe(48))"
 
@@ -223,7 +247,17 @@ docker compose up -d --build
 # 3. 初始化分诊科室/医生排班并创建管理员账号
 docker compose exec backend python scripts/seed_triage.py
 docker compose exec backend python scripts/create_user.py --username admin --role admin
+
+# 4. 拉取医学语料并导入 Milvus（必填，否则知识库为 0 条）
+git clone https://github.com/Toyhom/Chinese-medical-dialogue-data.git Chinese-medical-dialogue-data-master
+# 将 Data_数据/ 下各科室 .csv 复制到 backend/uploads/ 后执行清洗与入库
+docker compose exec backend python scripts/clean_data.py --split-by-dept
+# 首次入库需允许下载 BGE 模型；--limit 500 为每科室 500 条快速体验，去掉即全量 ~60.5 万条
+docker compose exec -e HF_HUB_OFFLINE=0 -e TRANSFORMERS_OFFLINE=0 -e HF_ENDPOINT=https://hf-mirror.com \
+  backend python scripts/ingest.py --cleaned --limit 500
 ```
+
+> 提示：`docker-compose.yml` 已将 Milvus 端口 `19530` 暴露到宿主机，也可以直接在宿主机（尤其是配备独立 GPU 的环境）按下方「本地开发环境 -> 导入医学知识库」命令向容器内 Milvus 写入数据。
 
 启动完成后访问：
 - 前端工作台：`http://localhost:8080`
@@ -243,7 +277,7 @@ docker compose exec backend python scripts/create_user.py --username admin --rol
 cd backend
 pip install -r requirements.txt
 cp .env.example .env
-# 编辑 backend/.env：填写 DATABASE_URL、LLM_API_KEY、AUTH_JWT_SECRET
+# 编辑 backend/.env：填写 DATABASE_URL、LLM_API_KEY、AUTH_JWT_SECRET（无 GPU 设 RERANKER_DEVICE=cpu）
 ```
 
 初始化数据库、分诊基础数据与管理员账号：
@@ -259,17 +293,26 @@ python scripts/seed_triage.py
 python scripts/create_user.py --username admin --role admin
 ```
 
-#### 2. 导入医学知识库（Milvus）
+#### 2. 拉取语料并导入医学知识库（Milvus）
 
-下载公开中文医疗对话数据集 [Chinese-medical-dialogue-data](https://github.com/Toyhom/Chinese-medical-dialogue-data) 置于仓库根目录，然后清洗并入库：
+在**仓库根目录**从 [Toyhom/Chinese-medical-dialogue-data](https://github.com/Toyhom/Chinese-medical-dialogue-data) 拉取公开中文医疗对话数据集（默认路径为 `Chinese-medical-dialogue-data-master/Data_数据`，与 `backend/app/config.py` 中 `MEDICAL_DATA_DIR` 一致）：
+
+```bash
+# 在仓库根目录拉取数据集（或在 GitHub 页面 Download ZIP 解压到同名目录）
+git clone https://github.com/Toyhom/Chinese-medical-dialogue-data.git Chinese-medical-dialogue-data-master
+```
+
+然后任选以下一种方式写入 Milvus（首次运行若本地未缓存 BGE 模型，请先设置 `HF_HUB_OFFLINE=0` 与 `TRANSFORMERS_OFFLINE=0`，国内可加 `HF_ENDPOINT=https://hf-mirror.com`）：
 
 ```bash
 cd backend
-# 数据清洗与按科室拆分
-python scripts/clean_data.py
 
-# Demo 快速体验（每科室 500 条）；去掉 --limit 参数即全量 ~60.5 万条入库
-python scripts/ingest.py --cleaned --limit 500
+# 方式 A：快速体验 — 直接读取 ../Chinese-medical-dialogue-data-master/Data_数据 入库（每科室 500 条）
+python scripts/ingest.py --limit 500
+
+# 方式 B：生产推荐 — 将 Data_数据 下各科室 .csv 放入 backend/uploads/，先清洗去重再按科室入库
+python scripts/clean_data.py --split-by-dept
+python scripts/ingest.py --cleaned --limit 500   # 去掉 --limit 即全量 ~60.5 万条入库
 ```
 
 #### 3. 启动前后端服务
